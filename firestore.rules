@@ -1,0 +1,514 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny everything outside explicitly matched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidClass(classId) {
+      return classId in ['wizard', 'archer', 'knight', 'priest', 'rogue', 'necromancer'];
+    }
+
+    function isValidZone(zoneId) {
+      return zoneId in ['TUTORIAL', 'NEXUS', 'BEACH', 'LOWLANDS', 'HIGHLANDS', 'GODLANDS'];
+    }
+
+    function isValidCategory(category) {
+      return category in ['weapon', 'ability', 'armor', 'ring', 'consumable'];
+    }
+
+    function isValidTier(tier) {
+      return tier in ['T0', 'T1', 'T2', 'T3', 'T4', 'UT', 'POT'];
+    }
+
+    function isValidStatValue(val, maxVal) {
+      return val is int && val >= 0 && val <= maxVal;
+    }
+
+    function isValidStats(stats) {
+      return stats is map &&
+        stats.keys().hasAll(['maxHp', 'maxMp', 'att', 'def', 'spd', 'dex', 'vit', 'wis']) &&
+        stats.keys().hasOnly(['maxHp', 'maxMp', 'att', 'def', 'spd', 'dex', 'vit', 'wis']) &&
+        isValidStatValue(stats.maxHp, 5000) &&
+        isValidStatValue(stats.maxMp, 5000) &&
+        isValidStatValue(stats.att, 500) &&
+        isValidStatValue(stats.def, 500) &&
+        isValidStatValue(stats.spd, 500) &&
+        isValidStatValue(stats.dex, 500) &&
+        isValidStatValue(stats.vit, 500) &&
+        isValidStatValue(stats.wis, 500);
+    }
+
+    function isValidItemRef(itemId) {
+      return itemId == null || (itemId is string && itemId.size() >= 1 && itemId.size() <= 48);
+    }
+
+    function isValidEquipment(eq) {
+      return eq is map &&
+        eq.keys().hasAll(['weapon', 'ability', 'armor', 'ring']) &&
+        eq.keys().hasOnly(['weapon', 'ability', 'armor', 'ring']) &&
+        isValidItemRef(eq.weapon) &&
+        isValidItemRef(eq.ability) &&
+        isValidItemRef(eq.armor) &&
+        isValidItemRef(eq.ring);
+    }
+
+    function isValidInventory(inv) {
+      return inv is list &&
+        inv.size() == 8 &&
+        isValidItemRef(inv[0]) &&
+        isValidItemRef(inv[1]) &&
+        isValidItemRef(inv[2]) &&
+        isValidItemRef(inv[3]) &&
+        isValidItemRef(inv[4]) &&
+        isValidItemRef(inv[5]) &&
+        isValidItemRef(inv[6]) &&
+        isValidItemRef(inv[7]);
+    }
+
+    function isValidVaultItems(vault, unlockedCount) {
+      return vault is list &&
+        vault.size() == 10 &&
+        isValidItemRef(vault[0]) &&
+        isValidItemRef(vault[1]) &&
+        isValidItemRef(vault[2]) &&
+        isValidItemRef(vault[3]) &&
+        isValidItemRef(vault[4]) &&
+        isValidItemRef(vault[5]) &&
+        (unlockedCount > 6 ? isValidItemRef(vault[6]) : vault[6] == null) &&
+        (unlockedCount > 7 ? isValidItemRef(vault[7]) : vault[7] == null) &&
+        (unlockedCount > 8 ? isValidItemRef(vault[8]) : vault[8] == null) &&
+        (unlockedCount > 9 ? isValidItemRef(vault[9]) : vault[9] == null);
+    }
+
+    function isValidHousingChest(chest) {
+      return chest is list &&
+        chest.size() == 4 &&
+        isValidItemRef(chest[0]) &&
+        isValidItemRef(chest[1]) &&
+        isValidItemRef(chest[2]) &&
+        isValidItemRef(chest[3]);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.uid is string &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() <= 254 &&
+        data.bestFame is int &&
+        data.bestFame >= 0 &&
+        data.bestFame <= 100000000 &&
+        data.lastUsername is string &&
+        data.lastUsername.size() >= 1 &&
+        data.lastUsername.size() <= 16 &&
+        data.gold is int &&
+        data.gold >= 0 &&
+        data.gold <= 100000000 &&
+        data.vaultSlotsUnlocked is int &&
+        data.vaultSlotsUnlocked >= 6 &&
+        data.vaultSlotsUnlocked <= 10 &&
+        isValidVaultItems(data.vaultItems, data.vaultSlotsUnlocked) &&
+        data.housingTier is int &&
+        data.housingTier >= 1 &&
+        data.housingTier <= 3 &&
+        isValidHousingChest(data.housingChest) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCharacterRecord(data, userId, characterId) {
+      return data.id is string &&
+        data.id == characterId &&
+        isValidId(data.id) &&
+        data.ownerId is string &&
+        data.ownerId == userId &&
+        data.username is string &&
+        data.username.size() >= 1 &&
+        data.username.size() <= 16 &&
+        isValidClass(data.classId) &&
+        data.level is int &&
+        data.level >= 1 &&
+        data.level <= 20 &&
+        data.xp is int &&
+        data.xp >= 0 &&
+        data.xp <= 10000000 &&
+        data.totalXp is int &&
+        data.totalXp >= 0 &&
+        data.totalXp <= 100000000 &&
+        data.fame is int &&
+        data.fame >= 0 &&
+        data.fame <= 100000000 &&
+        data.kills is int &&
+        data.kills >= 0 &&
+        data.kills <= 10000000 &&
+        data.godKills is int &&
+        data.godKills >= 0 &&
+        data.godKills <= 10000000 &&
+        isValidZone(data.highestZone) &&
+        data.timeAlive is int &&
+        data.timeAlive >= 0 &&
+        data.timeAlive <= 100000000 &&
+        data.tutorialCleared is bool &&
+        isValidStats(data.baseStats) &&
+        isValidEquipment(data.equipmentIds) &&
+        isValidInventory(data.inventoryIds) &&
+        data.hpPotions is int &&
+        data.hpPotions >= 0 &&
+        data.hpPotions <= 6 &&
+        data.mpPotions is int &&
+        data.mpPotions >= 0 &&
+        data.mpPotions <= 6 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuctionListing(data, auctionId) {
+      return data.id is string &&
+        data.id == auctionId &&
+        isValidId(data.id) &&
+        data.sellerId is string &&
+        isValidId(data.sellerId) &&
+        data.sellerName is string &&
+        data.sellerName.size() >= 1 &&
+        data.sellerName.size() <= 16 &&
+        data.itemId is string &&
+        data.itemId.size() >= 1 &&
+        data.itemId.size() <= 48 &&
+        data.itemName is string &&
+        data.itemName.size() >= 1 &&
+        data.itemName.size() <= 64 &&
+        isValidCategory(data.category) &&
+        isValidTier(data.tier) &&
+        data.usableClasses is list &&
+        data.usableClasses.size() >= 1 &&
+        data.usableClasses.size() <= 6 &&
+        data.usableClasses[0] is string &&
+        data.startingBid is int &&
+        data.startingBid >= 1 &&
+        data.startingBid <= 100000000 &&
+        data.currentBid is int &&
+        data.currentBid >= 0 &&
+        data.currentBid <= 100000000 &&
+        (data.buyoutPrice == null || (data.buyoutPrice is int && data.buyoutPrice >= data.startingBid && data.buyoutPrice <= 100000000)) &&
+        (data.highestBidderId == null || (data.highestBidderId is string && isValidId(data.highestBidderId))) &&
+        (data.highestBidderName == null || (data.highestBidderName is string && data.highestBidderName.size() >= 1 && data.highestBidderName.size() <= 16)) &&
+        data.durationHours in [2, 8, 24] &&
+        data.status in ['active', 'sold', 'cancelled', 'expired'] &&
+        data.sellerClaimed is bool &&
+        data.bidderClaimed is bool &&
+        data.createdAt is timestamp &&
+        data.expiresAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuctionRefund(data, refundId) {
+      return data.id is string &&
+        data.id == refundId &&
+        isValidId(data.id) &&
+        data.auctionId is string &&
+        isValidId(data.auctionId) &&
+        data.recipientId is string &&
+        isValidId(data.recipientId) &&
+        data.amount is int &&
+        data.amount >= 1 &&
+        data.amount <= 100000000 &&
+        data.itemName is string &&
+        data.itemName.size() >= 1 &&
+        data.itemName.size() <= 64 &&
+        data.claimed is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoomZone(zone) {
+      return zone in ['TUTORIAL', 'NEXUS', 'REALM', 'VAULT', 'AUCTION', 'HOUSING', 'BEACH', 'LOWLANDS', 'HIGHLANDS', 'GODLANDS'];
+    }
+
+    function isValidRoomPlayer(entry) {
+      return entry is map &&
+        entry.keys().hasAll(['peerId', 'uid', 'username', 'zone', 'updatedAt']) &&
+        entry.keys().hasOnly(['peerId', 'uid', 'username', 'zone', 'updatedAt']) &&
+        entry.peerId is string &&
+        entry.peerId.size() >= 1 &&
+        entry.peerId.size() <= 96 &&
+        entry.uid is string &&
+        entry.uid.size() >= 1 &&
+        entry.uid.size() <= 64 &&
+        entry.username is string &&
+        entry.username.size() >= 1 &&
+        entry.username.size() <= 16 &&
+        isValidRoomZone(entry.zone) &&
+        entry.updatedAt is int &&
+        entry.updatedAt >= 0;
+    }
+
+    function isValidRoomPlayers(players) {
+      return players is list &&
+        players.size() <= 60 &&
+        (players.size() == 0 || isValidRoomPlayer(players[0]));
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll([
+          'uid', 'email', 'bestFame', 'lastUsername', 'gold',
+          'vaultSlotsUnlocked', 'vaultItems', 'housingTier', 'housingChest',
+          'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'uid', 'email', 'bestFame', 'lastUsername', 'gold',
+          'vaultSlotsUnlocked', 'vaultItems', 'housingTier', 'housingChest',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().vaultSlotsUnlocked == 6 &&
+        incoming().housingTier == 1 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'bestFame', 'lastUsername', 'gold',
+          'vaultSlotsUnlocked', 'vaultItems', 'housingTier', 'housingChest',
+          'updatedAt'
+        ]) &&
+        isValidUserProfile(incoming(), userId) &&
+        ((('vaultSlotsUnlocked' in existing()) && incoming().vaultSlotsUnlocked == existing().vaultSlotsUnlocked) || (!('vaultSlotsUnlocked' in existing()) && incoming().vaultSlotsUnlocked == 6)) &&
+        ((('housingTier' in existing()) && incoming().housingTier == existing().housingTier) || (!('housingTier' in existing()) && incoming().housingTier == 1)) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /characters/{characterId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(characterId);
+        allow list: if isOwner(userId) && isValidId(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(characterId) &&
+          incoming().keys().hasAll([
+            'id', 'ownerId', 'username', 'classId', 'level', 'xp', 'totalXp',
+            'fame', 'kills', 'godKills', 'highestZone', 'timeAlive', 'tutorialCleared',
+            'baseStats', 'equipmentIds', 'inventoryIds', 'hpPotions', 'mpPotions',
+            'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'id', 'ownerId', 'username', 'classId', 'level', 'xp', 'totalXp',
+            'fame', 'kills', 'godKills', 'highestZone', 'timeAlive', 'tutorialCleared',
+            'baseStats', 'equipmentIds', 'inventoryIds', 'hpPotions', 'mpPotions',
+            'createdAt', 'updatedAt'
+          ]) &&
+          isValidCharacterRecord(incoming(), userId, characterId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(characterId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'username', 'level', 'xp', 'totalXp', 'fame', 'kills', 'godKills',
+            'highestZone', 'timeAlive', 'tutorialCleared', 'baseStats',
+            'equipmentIds', 'inventoryIds', 'hpPotions', 'mpPotions', 'updatedAt'
+          ]) &&
+          isValidCharacterRecord(incoming(), userId, characterId) &&
+          incoming().id == existing().id &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().classId == existing().classId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(characterId);
+      }
+    }
+
+    match /auctions/{auctionId} {
+      allow get: if isSignedIn() && isValidId(auctionId);
+      allow list: if isSignedIn() && (
+        resource.data.status == 'active' ||
+        resource.data.sellerId == request.auth.uid ||
+        resource.data.highestBidderId == request.auth.uid
+      );
+      allow create: if isSignedIn() &&
+        isValidId(auctionId) &&
+        incoming().keys().hasAll([
+          'id', 'sellerId', 'sellerName', 'itemId', 'itemName', 'category', 'tier',
+          'usableClasses', 'startingBid', 'currentBid', 'buyoutPrice',
+          'highestBidderId', 'highestBidderName', 'durationHours', 'status',
+          'sellerClaimed', 'bidderClaimed', 'createdAt', 'expiresAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'id', 'sellerId', 'sellerName', 'itemId', 'itemName', 'category', 'tier',
+          'usableClasses', 'startingBid', 'currentBid', 'buyoutPrice',
+          'highestBidderId', 'highestBidderName', 'durationHours', 'status',
+          'sellerClaimed', 'bidderClaimed', 'createdAt', 'expiresAt', 'updatedAt'
+        ]) &&
+        isValidAuctionListing(incoming(), auctionId) &&
+        incoming().sellerId == request.auth.uid &&
+        incoming().status == 'active' &&
+        incoming().currentBid == 0 &&
+        incoming().highestBidderId == null &&
+        incoming().highestBidderName == null &&
+        incoming().sellerClaimed == false &&
+        incoming().bidderClaimed == false &&
+        incoming().createdAt == request.time &&
+        incoming().expiresAt > request.time &&
+        incoming().expiresAt <= request.time + duration.value(25, 'h') &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(auctionId) &&
+        isValidAuctionListing(incoming(), auctionId) &&
+        incoming().id == existing().id &&
+        incoming().sellerId == existing().sellerId &&
+        incoming().sellerName == existing().sellerName &&
+        incoming().itemId == existing().itemId &&
+        incoming().itemName == existing().itemName &&
+        incoming().category == existing().category &&
+        incoming().tier == existing().tier &&
+        incoming().usableClasses == existing().usableClasses &&
+        incoming().startingBid == existing().startingBid &&
+        incoming().buyoutPrice == existing().buyoutPrice &&
+        incoming().durationHours == existing().durationHours &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().expiresAt == existing().expiresAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Non-seller places a higher bid on an active non-expired auction
+          (
+            existing().status == 'active' &&
+            request.time < existing().expiresAt &&
+            existing().sellerId != request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['currentBid', 'highestBidderId', 'highestBidderName', 'updatedAt']) &&
+            incoming().highestBidderId == request.auth.uid &&
+            incoming().highestBidderName is string &&
+            ((existing().currentBid == 0 && incoming().currentBid >= existing().startingBid) ||
+             (existing().currentBid > 0 && incoming().currentBid > existing().currentBid)) &&
+            (existing().buyoutPrice == null || incoming().currentBid < existing().buyoutPrice)
+          ) ||
+          // Action 2: Non-seller buys out an active non-expired auction immediately
+          (
+            existing().status == 'active' &&
+            request.time < existing().expiresAt &&
+            existing().sellerId != request.auth.uid &&
+            existing().buyoutPrice != null &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentBid', 'highestBidderId', 'highestBidderName', 'bidderClaimed', 'updatedAt']) &&
+            incoming().status == 'sold' &&
+            incoming().currentBid == existing().buyoutPrice &&
+            incoming().highestBidderId == request.auth.uid &&
+            incoming().highestBidderName is string &&
+            incoming().bidderClaimed == true
+          ) ||
+          // Action 3: Seller cancels an active auction that has no bids yet
+          (
+            existing().sellerId == request.auth.uid &&
+            existing().status == 'active' &&
+            existing().highestBidderId == null &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sellerClaimed', 'updatedAt']) &&
+            incoming().status == 'cancelled' &&
+            incoming().sellerClaimed == true
+          ) ||
+          // Action 4: Seller reclaims an expired auction that had no bids
+          (
+            existing().sellerId == request.auth.uid &&
+            existing().status == 'active' &&
+            request.time >= existing().expiresAt &&
+            existing().highestBidderId == null &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sellerClaimed', 'updatedAt']) &&
+            incoming().status == 'expired' &&
+            incoming().sellerClaimed == true
+          ) ||
+          // Action 5: Seller claims gold from a sold or expired-with-bidder auction
+          (
+            existing().sellerId == request.auth.uid &&
+            existing().sellerClaimed == false &&
+            (existing().status == 'sold' || (existing().status == 'active' && request.time >= existing().expiresAt && existing().highestBidderId != null)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sellerClaimed', 'updatedAt']) &&
+            incoming().status == 'sold' &&
+            incoming().sellerClaimed == true
+          ) ||
+          // Action 6: Winning bidder claims item from an expired-with-bid or sold auction
+          (
+            existing().highestBidderId == request.auth.uid &&
+            existing().bidderClaimed == false &&
+            (existing().status == 'sold' || (existing().status == 'active' && request.time >= existing().expiresAt)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'bidderClaimed', 'updatedAt']) &&
+            incoming().status == 'sold' &&
+            incoming().bidderClaimed == true
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /auctionRefunds/{refundId} {
+      allow get: if isSignedIn() && isValidId(refundId) && existing().recipientId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.recipientId == request.auth.uid;
+      allow create: if isSignedIn() &&
+        isValidId(refundId) &&
+        incoming().keys().hasAll(['id', 'auctionId', 'recipientId', 'amount', 'itemName', 'claimed', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'auctionId', 'recipientId', 'amount', 'itemName', 'claimed', 'createdAt', 'updatedAt']) &&
+        isValidAuctionRefund(incoming(), refundId) &&
+        incoming().recipientId != request.auth.uid &&
+        incoming().claimed == false &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/auctions/$(incoming().auctionId)) &&
+        get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == incoming().recipientId &&
+        get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.currentBid == incoming().amount &&
+        getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.highestBidderId == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.currentBid > get(/databases/$(database)/documents/auctions/$(incoming().auctionId)).data.currentBid;
+      allow update: if isSignedIn() &&
+        isValidId(refundId) &&
+        isValidAuctionRefund(incoming(), refundId) &&
+        existing().recipientId == request.auth.uid &&
+        existing().claimed == false &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'updatedAt']) &&
+        incoming().claimed == true &&
+        incoming().updatedAt == request.time &&
+        incoming().id == existing().id &&
+        incoming().auctionId == existing().auctionId &&
+        incoming().recipientId == existing().recipientId &&
+        incoming().amount == existing().amount &&
+        incoming().itemName == existing().itemName &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if false;
+    }
+
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && roomId == 'nexus';
+      allow list: if false;
+      allow create: if isSignedIn() &&
+        roomId == 'nexus' &&
+        incoming().keys().hasAll(['players', 'updatedAt']) &&
+        incoming().keys().hasOnly(['players', 'updatedAt']) &&
+        isValidRoomPlayers(incoming().players) &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        roomId == 'nexus' &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['players', 'updatedAt']) &&
+        isValidRoomPlayers(incoming().players) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

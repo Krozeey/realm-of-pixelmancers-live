@@ -1,0 +1,288 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated player account profile, gold balance, vault storage, and personal housing state.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user ID of the account owner."
+        },
+        "email": {
+          "type": "string",
+          "description": "Account email address."
+        },
+        "bestFame": {
+          "type": "number",
+          "description": "Highest fame score achieved across all characters."
+        },
+        "lastUsername": {
+          "type": "string",
+          "description": "Most recently chosen in-game character name."
+        },
+        "gold": {
+          "type": "number",
+          "description": "Account-wide gold currency balance."
+        },
+        "vaultSlotsUnlocked": {
+          "type": "number",
+          "description": "Number of unlocked vault slots (6 starter, max 10)."
+        },
+        "vaultItems": {
+          "type": "array",
+          "items": { "type": ["string", "null"] },
+          "description": "Fixed 10-slot account vault item ID array."
+        },
+        "housingTier": {
+          "type": "number",
+          "description": "Current personal housing upgrade tier (1 starter, max 3)."
+        },
+        "housingChest": {
+          "type": "array",
+          "items": { "type": ["string", "null"] },
+          "description": "Fixed 4-slot starter housing chest item ID array."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "bestFame",
+        "lastUsername",
+        "gold",
+        "vaultSlotsUnlocked",
+        "vaultItems",
+        "housingTier",
+        "housingChest",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CharacterRecord": {
+      "title": "CharacterRecord",
+      "description": "A saved permadeath hero slot belonging to a player (max 6 slots per user).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "username": { "type": "string" },
+        "classId": {
+          "type": "string",
+          "enum": ["wizard", "archer", "knight", "priest", "rogue", "necromancer"]
+        },
+        "level": { "type": "number" },
+        "xp": { "type": "number" },
+        "totalXp": { "type": "number" },
+        "fame": { "type": "number" },
+        "kills": { "type": "number" },
+        "godKills": { "type": "number" },
+        "highestZone": {
+          "type": "string",
+          "enum": ["TUTORIAL", "NEXUS", "BEACH", "LOWLANDS", "HIGHLANDS", "GODLANDS"]
+        },
+        "timeAlive": { "type": "number" },
+        "tutorialCleared": { "type": "boolean" },
+        "baseStats": {
+          "type": "object",
+          "properties": {
+            "maxHp": { "type": "number" },
+            "maxMp": { "type": "number" },
+            "att": { "type": "number" },
+            "def": { "type": "number" },
+            "spd": { "type": "number" },
+            "dex": { "type": "number" },
+            "vit": { "type": "number" },
+            "wis": { "type": "number" }
+          },
+          "required": ["maxHp", "maxMp", "att", "def", "spd", "dex", "vit", "wis"]
+        },
+        "equipmentIds": {
+          "type": "object",
+          "properties": {
+            "weapon": { "type": ["string", "null"] },
+            "ability": { "type": ["string", "null"] },
+            "armor": { "type": ["string", "null"] },
+            "ring": { "type": ["string", "null"] }
+          },
+          "required": ["weapon", "ability", "armor", "ring"]
+        },
+        "inventoryIds": {
+          "type": "array",
+          "items": { "type": ["string", "null"] }
+        },
+        "hpPotions": { "type": "number" },
+        "mpPotions": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "username",
+        "classId",
+        "level",
+        "xp",
+        "totalXp",
+        "fame",
+        "kills",
+        "godKills",
+        "highestZone",
+        "timeAlive",
+        "tutorialCleared",
+        "baseStats",
+        "equipmentIds",
+        "inventoryIds",
+        "hpPotions",
+        "mpPotions",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuctionListing": {
+      "title": "AuctionListing",
+      "description": "A cross-player marketplace listing in the Grand Auction House.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "sellerId": { "type": "string" },
+        "sellerName": { "type": "string" },
+        "itemId": { "type": "string" },
+        "itemName": { "type": "string" },
+        "category": {
+          "type": "string",
+          "enum": ["weapon", "ability", "armor", "ring", "consumable"]
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["T0", "T1", "T2", "T3", "T4", "UT", "POT"]
+        },
+        "usableClasses": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "startingBid": { "type": "number" },
+        "currentBid": { "type": "number" },
+        "buyoutPrice": { "type": ["number", "null"] },
+        "highestBidderId": { "type": ["string", "null"] },
+        "highestBidderName": { "type": ["string", "null"] },
+        "durationHours": { "type": "number", "enum": [2, 8, 24] },
+        "status": {
+          "type": "string",
+          "enum": ["active", "sold", "cancelled", "expired"]
+        },
+        "sellerClaimed": { "type": "boolean" },
+        "bidderClaimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "sellerId",
+        "sellerName",
+        "itemId",
+        "itemName",
+        "category",
+        "tier",
+        "usableClasses",
+        "startingBid",
+        "currentBid",
+        "buyoutPrice",
+        "highestBidderId",
+        "highestBidderName",
+        "durationHours",
+        "status",
+        "sellerClaimed",
+        "bidderClaimed",
+        "createdAt",
+        "expiresAt",
+        "updatedAt"
+      ]
+    },
+    "AuctionRefund": {
+      "title": "AuctionRefund",
+      "description": "Escrow refund voucher generated atomically when an existing bidder is outbid or bought out.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "auctionId": { "type": "string" },
+        "recipientId": { "type": "string" },
+        "amount": { "type": "number" },
+        "itemName": { "type": "string" },
+        "claimed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "auctionId",
+        "recipientId",
+        "amount",
+        "itemName",
+        "claimed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPresence": {
+      "title": "RoomPresence",
+      "description": "Shared WebRTC peer signaling directory for active players in rooms/nexus.",
+      "type": "object",
+      "properties": {
+        "players": {
+          "type": "array",
+          "description": "Array of active player PeerJS entries { peerId, uid, username, zone, updatedAt }.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "peerId": { "type": "string" },
+              "uid": { "type": "string" },
+              "username": { "type": "string" },
+              "zone": { "type": "string" },
+              "updatedAt": { "type": "number" }
+            },
+            "required": ["peerId", "uid", "username", "zone", "updatedAt"]
+          }
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last room presence sync."
+        }
+      },
+      "required": ["players", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private player account profile indexed by Firebase Auth UID."
+    },
+    "/users/{userId}/characters/{characterId}": {
+      "schema": { "$ref": "#/entities/CharacterRecord" },
+      "description": "Player's saved character slots (permadeath deletes document)."
+    },
+    "/auctions/{auctionId}": {
+      "schema": { "$ref": "#/entities/AuctionListing" },
+      "description": "Player-created marketplace auctions with bidding and instant buyout."
+    },
+    "/auctionRefunds/{refundId}": {
+      "schema": { "$ref": "#/entities/AuctionRefund" },
+      "description": "Atomic outbid refund vouchers claimable by the outbid player."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Real-time PeerJS peer signaling directory (rooms/nexus)."
+    }
+  }
+}
