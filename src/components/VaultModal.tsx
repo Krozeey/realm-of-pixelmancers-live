@@ -238,7 +238,7 @@ export const VaultModal: React.FC<VaultModalProps> = ({
           )}
 
           {/* Inspector Footer */}
-          <div className="min-h-[54px] bg-[#0b0d14] border border-[#23293c] px-3.5 py-2 flex items-center justify-between gap-4">
+          <div className="h-[54px] overflow-hidden bg-[#0b0d14] border border-[#23293c] px-3.5 py-2 flex items-center justify-between gap-4">
             {hoveredItem ? (
               <>
                 <div className="min-w-0">

@@ -11,6 +11,7 @@ import {
 } from 'firebase/auth';
 import {
   Timestamp,
+  Unsubscribe,
   collection,
   deleteDoc,
   doc,
@@ -18,6 +19,7 @@ import {
   getDocFromServer,
   getDocs,
   limit,
+  onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
@@ -33,10 +35,24 @@ import {
   AuctionDurationHours,
   AuctionListing,
   AuctionRefund,
+  BlockedPlayerEntry,
+  ChatChannel,
+  ChatMessageEntry,
   ClassId,
+  FriendEntry,
+  FriendRequest,
+  GroupInvite,
+  GroupMember,
+  GroupType,
   ItemDefinition,
+  PlayerGroup,
+  PlayerRole,
   RoomPlayerEntry,
   SavedCharacter,
+  SocialSettings,
+  TradeSession,
+  TradeStatus,
+  WhisperEntry,
   ZoneId,
 } from './game/types';
 
@@ -114,7 +130,31 @@ async function testConnection() {
 void testConnection();
 
 const USERNAME_EMAIL_DOMAIN = 'users.pixelmancers.game';
+const ADMIN_ACCOUNT_EMAIL = 'krozeey@users.pixelmancers.game';
+const ADMIN_ACCOUNT_UID = 'BCnflqje44MjitVR5S3Yx2fUcN13';
 let pendingDisplayName: string | null = null;
+
+export function isAdminAccount(user: User | null | undefined): boolean {
+  if (!user) return false;
+  const email = (user.email ?? '').trim().toLowerCase();
+  return email === ADMIN_ACCOUNT_EMAIL || user.uid === ADMIN_ACCOUNT_UID;
+}
+
+export function isAdminIdentity(uid: string | null | undefined, username?: string | null): boolean {
+  if (uid === ADMIN_ACCOUNT_UID) return true;
+  if (username && username.trim().toLowerCase() === 'krozeey' && !uid) return true;
+  return false;
+}
+
+export function getUserRole(user: User | null | undefined): PlayerRole {
+  return isAdminAccount(user) ? 'admin' : 'player';
+}
+
+export function getRolePriority(role: PlayerRole): number {
+  if (role === 'admin') return 0;
+  if (role === 'vip') return 1;
+  return 2;
+}
 
 export function formatAccountLabel(user: User): string {
   if (user.email && user.email.endsWith(`@${USERNAME_EMAIL_DOMAIN}`)) {
@@ -955,6 +995,39 @@ const VALID_ROOM_ZONES = new Set([
 ]);
 const ROOM_ENTRY_TTL_MS = 30000;
 
+function normalizePlayerRole(raw: unknown, uid?: string): PlayerRole {
+  if (uid === ADMIN_ACCOUNT_UID) return 'admin';
+  if (raw === 'admin' || raw === 'vip' || raw === 'player') return raw;
+  return 'player';
+}
+
+export function defaultRegionForZone(zone: string): string {
+  switch (zone) {
+    case 'TUTORIAL':
+      return 'Tutorial';
+    case 'NEXUS':
+      return 'Nexus';
+    case 'VAULT':
+      return 'Vault';
+    case 'AUCTION':
+      return 'Auction House';
+    case 'HOUSING':
+      return 'Housing';
+    case 'BEACH':
+      return 'Beach';
+    case 'LOWLANDS':
+      return 'Lowlands';
+    case 'HIGHLANDS':
+      return 'Highlands';
+    case 'GODLANDS':
+      return 'Godrealm';
+    case 'REALM':
+      return 'Realm';
+    default:
+      return zone || 'Nexus';
+  }
+}
+
 function sanitizeRoomPlayer(raw: unknown, fallbackNow: number): RoomPlayerEntry | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
@@ -964,23 +1037,55 @@ function sanitizeRoomPlayer(raw: unknown, fallbackNow: number): RoomPlayerEntry 
   const updatedAt = typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? Math.round(r.updatedAt) : 0;
   if (!peerId || !uid || !zone || updatedAt <= 0) return null;
   if (fallbackNow - updatedAt > ROOM_ENTRY_TTL_MS) return null;
+  const rawRegion = typeof r.region === 'string' ? r.region.trim().slice(0, 48) : '';
+  const tx = typeof r.tx === 'number' && Number.isFinite(r.tx) ? Math.max(0, Math.min(2000, Math.floor(r.tx))) : 0;
+  const ty = typeof r.ty === 'number' && Number.isFinite(r.ty) ? Math.max(0, Math.min(2000, Math.floor(r.ty))) : 0;
   return {
     peerId,
     uid,
     username: sanitizeUsername(typeof r.username === 'string' ? r.username : 'PixelHero'),
     zone,
+    region: rawRegion || defaultRegionForZone(zone),
+    tx,
+    ty,
+    role: normalizePlayerRole(r.role, uid),
     updatedAt,
   };
+}
+
+export function sortWorldPlayers(players: RoomPlayerEntry[]): RoomPlayerEntry[] {
+  const byUid = new Map<string, RoomPlayerEntry>();
+  for (const p of players) {
+    const existing = byUid.get(p.uid);
+    if (!existing || p.updatedAt > existing.updatedAt) {
+      byUid.set(p.uid, {
+        ...p,
+        region: p.region || defaultRegionForZone(p.zone),
+        role: normalizePlayerRole(p.role, p.uid),
+      });
+    }
+  }
+  return Array.from(byUid.values()).sort((a, b) => {
+    const pa = getRolePriority(a.role);
+    const pb = getRolePriority(b.role);
+    if (pa !== pb) return pa - pb;
+    return a.username.localeCompare(b.username, undefined, { sensitivity: 'base' });
+  });
 }
 
 export async function syncNexusRoomPresence(entry: RoomPlayerEntry): Promise<RoomPlayerEntry[]> {
   const ref = doc(db, 'rooms', 'nexus');
   const now = Date.now();
+  const safeZone = VALID_ROOM_ZONES.has(entry.zone) ? entry.zone : 'NEXUS';
   const cleanEntry: RoomPlayerEntry = {
     peerId: entry.peerId.trim().slice(0, 96),
     uid: entry.uid.trim().slice(0, 64),
     username: sanitizeUsername(entry.username),
-    zone: VALID_ROOM_ZONES.has(entry.zone) ? entry.zone : 'NEXUS',
+    zone: safeZone,
+    region: (entry.region || defaultRegionForZone(safeZone)).trim().slice(0, 48) || 'Nexus',
+    tx: Math.max(0, Math.min(2000, Math.floor(entry.tx || 0))),
+    ty: Math.max(0, Math.min(2000, Math.floor(entry.ty || 0))),
+    role: normalizePlayerRole(entry.role, entry.uid),
     updatedAt: now,
   };
 
@@ -1021,6 +1126,48 @@ export async function syncNexusRoomPresence(entry: RoomPlayerEntry): Promise<Roo
   }
 }
 
+export async function fetchWorldOnlinePlayers(): Promise<RoomPlayerEntry[]> {
+  const ref = doc(db, 'rooms', 'nexus');
+  const now = Date.now();
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists() || !Array.isArray(snap.data().players)) return [];
+    const parsed: RoomPlayerEntry[] = [];
+    for (const raw of snap.data().players) {
+      const p = sanitizeRoomPlayer(raw, now);
+      if (p) parsed.push(p);
+    }
+    return sortWorldPlayers(parsed);
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeWorldOnlinePlayers(
+  onUpdate: (players: RoomPlayerEntry[]) => void
+): Unsubscribe {
+  const ref = doc(db, 'rooms', 'nexus');
+  return onSnapshot(
+    ref,
+    (snap) => {
+      const now = Date.now();
+      if (!snap.exists() || !Array.isArray(snap.data().players)) {
+        onUpdate([]);
+        return;
+      }
+      const parsed: RoomPlayerEntry[] = [];
+      for (const raw of snap.data().players) {
+        const p = sanitizeRoomPlayer(raw, now);
+        if (p) parsed.push(p);
+      }
+      onUpdate(sortWorldPlayers(parsed));
+    },
+    (err) => {
+      console.warn('World online roster listener error:', err);
+    }
+  );
+}
+
 export async function removeNexusRoomPresence(uid: string, peerId: string | null): Promise<void> {
   if (!uid) return;
   const ref = doc(db, 'rooms', 'nexus');
@@ -1044,5 +1191,1220 @@ export async function removeNexusRoomPresence(uid: string, peerId: string | null
     });
   } catch {
     // Best-effort cleanup on leave/signout
+  }
+}
+
+function makeRevTimeId(prefix: string): string {
+  const rev = String(Math.max(0, 9999999999999 - Date.now())).padStart(13, '0');
+  const rand = Math.random().toString(36).slice(2, 7);
+  return `${prefix}_${rev}_${rand}`;
+}
+
+function makeFriendPairId(uidA: string, uidB: string): string {
+  return uidA < uidB ? `${uidA}_${uidB}` : `${uidB}_${uidA}`;
+}
+
+export async function registerPlayerDirectory(user: User, displayUsername?: string): Promise<void> {
+  const rawName = (displayUsername || formatAccountLabel(user)).trim();
+  const cleanName = sanitizeUsername(rawName);
+  const key = cleanName.toLowerCase();
+  if (!/^[a-z0-9_-]{3,16}$/.test(key)) return;
+  const role: PlayerRole = getUserRole(user);
+  const ref = doc(db, 'playerDirectory', key);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid: user.uid,
+        username: cleanName,
+        usernameLower: key,
+        role,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (snap.data().uid === user.uid) {
+      await updateDoc(ref, {
+        username: cleanName,
+        role,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('Directory registration skipped:', err);
+  }
+}
+
+export async function lookupPlayerByName(
+  rawName: string,
+  onlinePlayersFallback: RoomPlayerEntry[] = []
+): Promise<{ uid: string; username: string; role: PlayerRole } | null> {
+  const clean = rawName.trim();
+  if (!clean) return null;
+  const key = clean.toLowerCase();
+
+  // Check active online world list first for instant hit & live name
+  const onlineMatch = onlinePlayersFallback.find((p) => p.username.toLowerCase() === key);
+  if (onlineMatch) {
+    return {
+      uid: onlineMatch.uid,
+      username: onlineMatch.username,
+      role: normalizePlayerRole(onlineMatch.role, onlineMatch.uid),
+    };
+  }
+
+  if (!/^[a-z0-9_-]{3,16}$/.test(key)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'playerDirectory', key));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const uid = typeof d.uid === 'string' ? d.uid : '';
+    if (!uid) return null;
+    return {
+      uid,
+      username: sanitizeUsername(typeof d.username === 'string' ? d.username : clean),
+      role: normalizePlayerRole(d.role, uid),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeFriends(
+  uid: string,
+  onUpdate: (friends: FriendEntry[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'users', uid, 'friends'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: FriendEntry[] = snap.docs.map((d) => {
+        const data = d.data();
+        const targetUid = String(data.uid ?? d.id);
+        return {
+          uid: targetUid,
+          username: sanitizeUsername(typeof data.username === 'string' ? data.username : 'Player'),
+          role: normalizePlayerRole(data.role, targetUid),
+          addedAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+        };
+      });
+      list.sort((a, b) => a.username.localeCompare(b.username, undefined, { sensitivity: 'base' }));
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Friends listener error:', err);
+    }
+  );
+}
+
+export function subscribeBlocked(
+  uid: string,
+  onUpdate: (blocked: BlockedPlayerEntry[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'users', uid, 'blocked'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: BlockedPlayerEntry[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          uid: String(data.uid ?? d.id),
+          username: sanitizeUsername(typeof data.username === 'string' ? data.username : 'Player'),
+          blockedAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+        };
+      });
+      list.sort((a, b) => b.blockedAtMs - a.blockedAtMs);
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Blocked listener error:', err);
+    }
+  );
+}
+
+export async function getSocialSettings(uid: string): Promise<SocialSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'socialSettings', uid));
+    if (!snap.exists()) {
+      return { uid, allowTrades: true, allowWhispers: true };
+    }
+    const d = snap.data();
+    return {
+      uid,
+      allowTrades: d.allowTrades !== false,
+      allowWhispers: d.allowWhispers !== false,
+    };
+  } catch {
+    return { uid, allowTrades: true, allowWhispers: true };
+  }
+}
+
+export async function saveSocialSettings(
+  uid: string,
+  settings: { allowTrades: boolean; allowWhispers: boolean }
+): Promise<void> {
+  const ref = doc(db, 'socialSettings', uid);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        allowTrades: settings.allowTrades,
+        allowWhispers: settings.allowWhispers,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        allowTrades: settings.allowTrades,
+        allowWhispers: settings.allowWhispers,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `socialSettings/${uid}`);
+  }
+}
+
+export function subscribeMySocialSettings(
+  uid: string,
+  onUpdate: (settings: SocialSettings) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'socialSettings', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate({ uid, allowTrades: true, allowWhispers: true });
+        return;
+      }
+      const d = snap.data();
+      onUpdate({
+        uid,
+        allowTrades: d.allowTrades !== false,
+        allowWhispers: d.allowWhispers !== false,
+      });
+    },
+    (err) => {
+      console.warn('Social settings listener error:', err);
+    }
+  );
+}
+
+export function subscribeIncomingFriendRequests(
+  uid: string,
+  onUpdate: (requests: FriendRequest[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'friendRequests'),
+    where('participants', 'array-contains', uid),
+    limit(30)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: FriendRequest[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const fromUid = String(data.fromUid ?? '');
+          const toUid = String(data.toUid ?? '');
+          const status =
+            data.status === 'accepted' || data.status === 'declined' ? data.status : 'pending';
+          return {
+            id: d.id,
+            participants: Array.isArray(data.participants)
+              ? data.participants.filter((u): u is string => typeof u === 'string')
+              : [fromUid, toUid],
+            fromUid,
+            fromUsername: sanitizeUsername(
+              typeof data.fromUsername === 'string' ? data.fromUsername : 'Player'
+            ),
+            fromRole: normalizePlayerRole(data.fromRole, fromUid),
+            toUid,
+            toUsername: sanitizeUsername(
+              typeof data.toUsername === 'string' ? data.toUsername : 'Player'
+            ),
+            toRole: normalizePlayerRole(data.toRole, toUid),
+            status,
+            createdAtMs:
+              data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+          } satisfies FriendRequest;
+        })
+        .filter((r) => r.toUid === uid && r.status === 'pending');
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Friend request listener error:', err);
+    }
+  );
+}
+
+export async function sendFriendRequest(params: {
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  targetName: string;
+  myFriends?: FriendEntry[];
+  onlinePlayersFallback?: RoomPlayerEntry[];
+}): Promise<{ outcome: 'sent' | 'accepted'; username: string }> {
+  const resolved = await lookupPlayerByName(params.targetName, params.onlinePlayersFallback ?? []);
+  if (!resolved) {
+    throw new Error(
+      `Player "${params.targetName.trim()}" was not found. Make sure they have signed in at least once.`
+    );
+  }
+  if (resolved.uid === params.fromUid) {
+    throw new Error('You cannot add yourself as a friend.');
+  }
+  if (params.myFriends?.some((f) => f.uid === resolved.uid)) {
+    throw new Error(`${resolved.username} is already your friend.`);
+  }
+
+  const blockedRef = doc(db, 'users', params.fromUid, 'blocked', resolved.uid);
+  await deleteDoc(blockedRef).catch(() => {});
+
+  const reqId = makeFriendPairId(params.fromUid, resolved.uid);
+  const reqRef = doc(db, 'friendRequests', reqId);
+  const myFriendRef = doc(db, 'users', params.fromUid, 'friends', resolved.uid);
+  const theirFriendRef = doc(db, 'users', resolved.uid, 'friends', params.fromUid);
+
+  const outcome = await runTransaction(db, async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+
+    const existing = reqSnap.exists() ? (reqSnap.data() as Record<string, unknown>) : null;
+    if (existing && existing.status === 'pending') {
+      if (existing.fromUid === params.fromUid) {
+        throw new Error(`Friend request already sent to ${resolved.username}.`);
+      }
+      // They already sent us a pending friend request — auto-accept mutually
+      const myFriendSnap = await tx.get(myFriendRef);
+      const theirFriendSnap = await tx.get(theirFriendRef);
+      tx.update(reqRef, {
+        status: 'accepted',
+        updatedAt: serverTimestamp(),
+      });
+      if (myFriendSnap.exists()) {
+        tx.update(myFriendRef, {
+          username: resolved.username,
+          role: resolved.role,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(myFriendRef, {
+          uid: resolved.uid,
+          username: resolved.username,
+          role: resolved.role,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      if (theirFriendSnap.exists()) {
+        tx.update(theirFriendRef, {
+          username: sanitizeUsername(params.fromUsername),
+          role: normalizePlayerRole(params.fromRole, params.fromUid),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(theirFriendRef, {
+          uid: params.fromUid,
+          username: sanitizeUsername(params.fromUsername),
+          role: normalizePlayerRole(params.fromRole, params.fromUid),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return 'accepted' as const;
+    }
+
+    const payload = {
+      id: reqId,
+      participants:
+        params.fromUid < resolved.uid
+          ? [params.fromUid, resolved.uid]
+          : [resolved.uid, params.fromUid],
+      fromUid: params.fromUid,
+      fromUsername: sanitizeUsername(params.fromUsername),
+      fromRole: normalizePlayerRole(params.fromRole, params.fromUid),
+      toUid: resolved.uid,
+      toUsername: resolved.username,
+      toRole: resolved.role,
+      status: 'pending',
+      updatedAt: serverTimestamp(),
+    };
+
+    if (reqSnap.exists()) {
+      tx.update(reqRef, {
+        fromUid: payload.fromUid,
+        fromUsername: payload.fromUsername,
+        fromRole: payload.fromRole,
+        toUid: payload.toUid,
+        toUsername: payload.toUsername,
+        toRole: payload.toRole,
+        status: payload.status,
+        updatedAt: payload.updatedAt,
+      });
+    } else {
+      tx.set(reqRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return 'sent' as const;
+  });
+
+  return { outcome, username: resolved.username };
+}
+
+export async function respondToFriendRequest(params: {
+  request: FriendRequest;
+  myUid: string;
+  myUsername: string;
+  myRole: PlayerRole;
+  accept: boolean;
+}): Promise<void> {
+  const reqRef = doc(db, 'friendRequests', params.request.id);
+  if (!params.accept) {
+    await updateDoc(reqRef, {
+      status: 'declined',
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  const myFriendRef = doc(db, 'users', params.myUid, 'friends', params.request.fromUid);
+  const theirFriendRef = doc(db, 'users', params.request.fromUid, 'friends', params.myUid);
+
+  await runTransaction(db, async (tx) => {
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists()) throw new Error('Friend request no longer exists.');
+    const myFriendSnap = await tx.get(myFriendRef);
+    const theirFriendSnap = await tx.get(theirFriendRef);
+
+    tx.update(reqRef, {
+      status: 'accepted',
+      updatedAt: serverTimestamp(),
+    });
+
+    if (myFriendSnap.exists()) {
+      tx.update(myFriendRef, {
+        username: params.request.fromUsername,
+        role: params.request.fromRole,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(myFriendRef, {
+        uid: params.request.fromUid,
+        username: params.request.fromUsername,
+        role: params.request.fromRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const cleanMe = sanitizeUsername(params.myUsername);
+    const cleanMyRole = normalizePlayerRole(params.myRole, params.myUid);
+    if (theirFriendSnap.exists()) {
+      tx.update(theirFriendRef, {
+        username: cleanMe,
+        role: cleanMyRole,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(theirFriendRef, {
+        uid: params.myUid,
+        username: cleanMe,
+        role: cleanMyRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+}
+
+export async function removeFriend(myUid: string, targetUid: string): Promise<void> {
+  const path = `users/${myUid}/friends/${targetUid}`;
+  try {
+    await deleteDoc(doc(db, 'users', myUid, 'friends', targetUid));
+    await deleteDoc(doc(db, 'users', targetUid, 'friends', myUid)).catch(() => {});
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function blockPlayer(
+  myUid: string,
+  target: string | { uid: string; username: string; role?: PlayerRole },
+  onlinePlayersFallback: RoomPlayerEntry[] = []
+): Promise<BlockedPlayerEntry> {
+  const resolved =
+    typeof target === 'string'
+      ? await lookupPlayerByName(target, onlinePlayersFallback)
+      : {
+          uid: target.uid,
+          username: sanitizeUsername(target.username),
+          role: normalizePlayerRole(target.role, target.uid),
+        };
+
+  if (!resolved) {
+    throw new Error(`Player "${typeof target === 'string' ? target.trim() : ''}" was not found.`);
+  }
+  if (resolved.uid === myUid) {
+    throw new Error('You cannot block yourself.');
+  }
+
+  const blockedRef = doc(db, 'users', myUid, 'blocked', resolved.uid);
+  const friendRef = doc(db, 'users', myUid, 'friends', resolved.uid);
+  const theirFriendRef = doc(db, 'users', resolved.uid, 'friends', myUid);
+  try {
+    await deleteDoc(friendRef).catch(() => {});
+    await deleteDoc(theirFriendRef).catch(() => {});
+    const existing = await getDoc(blockedRef);
+    if (existing.exists()) {
+      await updateDoc(blockedRef, {
+        username: resolved.username,
+        role: resolved.role,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(blockedRef, {
+        uid: resolved.uid,
+        username: resolved.username,
+        role: resolved.role,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return {
+      uid: resolved.uid,
+      username: resolved.username,
+      blockedAtMs: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `users/${myUid}/blocked/${resolved.uid}`);
+  }
+}
+
+export async function unblockPlayer(myUid: string, targetUid: string): Promise<void> {
+  const path = `users/${myUid}/blocked/${targetUid}`;
+  try {
+    await deleteDoc(doc(db, 'users', myUid, 'blocked', targetUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function mapGroupDoc(id: string, data: Record<string, unknown>): PlayerGroup {
+  const type: GroupType = data.type === 'raid' ? 'raid' : 'party';
+  const rawMembers = Array.isArray(data.members) ? data.members : [];
+  const members: GroupMember[] = rawMembers
+    .map((m) => {
+      if (!m || typeof m !== 'object') return null;
+      const rec = m as Record<string, unknown>;
+      const uid = typeof rec.uid === 'string' ? rec.uid : '';
+      if (!uid) return null;
+      const clsRaw = typeof rec.classId === 'string' ? rec.classId : 'wizard';
+      const classId: ClassId = VALID_CLASSES.includes(clsRaw as ClassId) ? (clsRaw as ClassId) : 'wizard';
+      return {
+        uid,
+        username: sanitizeUsername(typeof rec.username === 'string' ? rec.username : 'Player'),
+        role: normalizePlayerRole(rec.role, uid),
+        classId,
+      };
+    })
+    .filter((m): m is GroupMember => m !== null);
+
+  const memberUids = Array.isArray(data.memberUids)
+    ? data.memberUids.filter((u): u is string => typeof u === 'string')
+    : members.map((m) => m.uid);
+
+  return {
+    id,
+    type,
+    leaderUid: String(data.leaderUid ?? ''),
+    leaderName: sanitizeUsername(typeof data.leaderName === 'string' ? data.leaderName : 'Leader'),
+    memberUids,
+    members,
+    createdAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+  };
+}
+
+export function subscribeMyGroups(
+  uid: string,
+  onUpdate: (groups: PlayerGroup[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'groups'), where('memberUids', 'array-contains', uid), limit(4));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => mapGroupDoc(d.id, d.data() as Record<string, unknown>));
+      list.sort((a, b) => a.createdAtMs - b.createdAtMs);
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Groups listener error:', err);
+    }
+  );
+}
+
+export function subscribeMyInvites(
+  uid: string,
+  onUpdate: (invites: GroupInvite[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'groupInvites'),
+    where('toUid', '==', uid),
+    where('status', '==', 'pending'),
+    limit(10)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: GroupInvite[] = snap.docs.map((d) => {
+        const data = d.data();
+        const fromUid = String(data.fromUid ?? '');
+        return {
+          id: d.id,
+          groupId: String(data.groupId ?? ''),
+          groupType: data.groupType === 'raid' ? 'raid' : 'party',
+          fromUid,
+          fromUsername: sanitizeUsername(typeof data.fromUsername === 'string' ? data.fromUsername : 'Player'),
+          fromRole: normalizePlayerRole(data.fromRole, fromUid),
+          toUid: String(data.toUid ?? ''),
+          toUsername: sanitizeUsername(typeof data.toUsername === 'string' ? data.toUsername : 'Player'),
+          status:
+            data.status === 'accepted' || data.status === 'declined' ? data.status : 'pending',
+          createdAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+        };
+      });
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Invites listener error:', err);
+    }
+  );
+}
+
+export async function createOrGetGroupForInvite(params: {
+  leaderUid: string;
+  leaderUsername: string;
+  leaderRole: PlayerRole;
+  leaderClassId: ClassId;
+  groupType: GroupType;
+  existingGroup: PlayerGroup | null;
+}): Promise<PlayerGroup> {
+  if (params.existingGroup) {
+    return params.existingGroup;
+  }
+  const groupId = `grp_${params.groupType}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const leaderMember: GroupMember = {
+    uid: params.leaderUid,
+    username: sanitizeUsername(params.leaderUsername),
+    role: normalizePlayerRole(params.leaderRole, params.leaderUid),
+    classId: VALID_CLASSES.includes(params.leaderClassId) ? params.leaderClassId : 'wizard',
+  };
+  await setDoc(doc(db, 'groups', groupId), {
+    id: groupId,
+    type: params.groupType,
+    leaderUid: params.leaderUid,
+    leaderName: leaderMember.username,
+    memberUids: [params.leaderUid],
+    members: [leaderMember],
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  return {
+    id: groupId,
+    type: params.groupType,
+    leaderUid: params.leaderUid,
+    leaderName: leaderMember.username,
+    memberUids: [params.leaderUid],
+    members: [leaderMember],
+    createdAtMs: Date.now(),
+  };
+}
+
+export async function sendGroupInvite(params: {
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  fromClassId: ClassId;
+  target: string | { uid: string; username: string };
+  groupType: GroupType;
+  existingGroup: PlayerGroup | null;
+  currentGroups?: PlayerGroup[];
+  onlinePlayersFallback?: RoomPlayerEntry[];
+}): Promise<void> {
+  const oppositeGroup = (params.currentGroups ?? []).find((g) => g.type !== params.groupType);
+  if (oppositeGroup) {
+    throw new Error(
+      `Leave your current ${oppositeGroup.type === 'raid' ? 'Raid' : 'Party'} before creating a ${
+        params.groupType === 'raid' ? 'Raid' : 'Party'
+      }.`
+    );
+  }
+
+  const resolved =
+    typeof params.target === 'string'
+      ? await lookupPlayerByName(params.target, params.onlinePlayersFallback ?? [])
+      : { uid: params.target.uid, username: sanitizeUsername(params.target.username) };
+
+  if (!resolved) {
+    throw new Error(`Player "${typeof params.target === 'string' ? params.target.trim() : ''}" not found.`);
+  }
+  if (resolved.uid === params.fromUid) {
+    throw new Error('You cannot invite yourself.');
+  }
+  if (params.existingGroup?.memberUids.includes(resolved.uid)) {
+    throw new Error(`${resolved.username} is already in your ${params.groupType}.`);
+  }
+
+  const maxSize = params.groupType === 'party' ? 6 : 25;
+  if (params.existingGroup && params.existingGroup.memberUids.length >= maxSize) {
+    throw new Error(`Your ${params.groupType} is full (${maxSize} max).`);
+  }
+
+  const group = await createOrGetGroupForInvite({
+    leaderUid: params.fromUid,
+    leaderUsername: params.fromUsername,
+    leaderRole: params.fromRole,
+    leaderClassId: params.fromClassId,
+    groupType: params.groupType,
+    existingGroup: params.existingGroup,
+  });
+
+  const inviteId = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  await setDoc(doc(db, 'groupInvites', inviteId), {
+    id: inviteId,
+    groupId: group.id,
+    groupType: params.groupType,
+    fromUid: params.fromUid,
+    fromUsername: sanitizeUsername(params.fromUsername),
+    fromRole: normalizePlayerRole(params.fromRole, params.fromUid),
+    toUid: resolved.uid,
+    toUsername: sanitizeUsername(resolved.username),
+    status: 'pending',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function respondToGroupInvite(params: {
+  invite: GroupInvite;
+  myUid: string;
+  myUsername: string;
+  myRole: PlayerRole;
+  myClassId: ClassId;
+  accept: boolean;
+  currentSameTypeGroup?: PlayerGroup | null;
+  currentGroups?: PlayerGroup[];
+}): Promise<void> {
+  const inviteRef = doc(db, 'groupInvites', params.invite.id);
+  if (!params.accept) {
+    await updateDoc(inviteRef, {
+      status: 'declined',
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  // Enforce single group membership: leave any existing Party or Raid before joining the new one
+  const toLeave = params.currentGroups?.length
+    ? params.currentGroups
+    : params.currentSameTypeGroup
+    ? [params.currentSameTypeGroup]
+    : [];
+  for (const grp of toLeave) {
+    if (grp.id !== params.invite.groupId) {
+      await leaveOrDisbandGroup(grp, params.myUid).catch(() => {});
+    }
+  }
+
+  const groupRef = doc(db, 'groups', params.invite.groupId);
+  await runTransaction(db, async (tx) => {
+    const gSnap = await tx.get(groupRef);
+    if (!gSnap.exists()) {
+      throw new Error('That group no longer exists.');
+    }
+    const g = mapGroupDoc(gSnap.id, gSnap.data() as Record<string, unknown>);
+    const maxSize = g.type === 'party' ? 6 : 25;
+    if (g.memberUids.length >= maxSize && !g.memberUids.includes(params.myUid)) {
+      throw new Error(`That ${g.type} is already full.`);
+    }
+    if (!g.memberUids.includes(params.myUid)) {
+      const nextMember: GroupMember = {
+        uid: params.myUid,
+        username: sanitizeUsername(params.myUsername),
+        role: normalizePlayerRole(params.myRole, params.myUid),
+        classId: VALID_CLASSES.includes(params.myClassId) ? params.myClassId : 'wizard',
+      };
+      tx.update(groupRef, {
+        memberUids: [...g.memberUids, params.myUid],
+        members: [...g.members, nextMember],
+        updatedAt: serverTimestamp(),
+      });
+    }
+    tx.update(inviteRef, {
+      status: 'accepted',
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+export async function leaveOrDisbandGroup(group: PlayerGroup, myUid: string): Promise<void> {
+  const ref = doc(db, 'groups', group.id);
+  if (group.leaderUid === myUid) {
+    if (group.members.length <= 1) {
+      await deleteDoc(ref);
+      return;
+    }
+    const nextMembers = group.members.filter((m) => m.uid !== myUid);
+    const nextLeader = nextMembers[0];
+    await updateDoc(ref, {
+      leaderUid: nextLeader.uid,
+      leaderName: nextLeader.username,
+      memberUids: nextMembers.map((m) => m.uid),
+      members: nextMembers,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const g = mapGroupDoc(snap.id, snap.data() as Record<string, unknown>);
+    const nextMembers = g.members.filter((m) => m.uid !== myUid);
+    if (nextMembers.length === 0) {
+      tx.delete(ref);
+    } else {
+      tx.update(ref, {
+        memberUids: nextMembers.map((m) => m.uid),
+        members: nextMembers,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  });
+}
+
+export async function kickGroupMember(
+  groupId: string,
+  leaderUid: string,
+  targetUid: string
+): Promise<void> {
+  if (leaderUid === targetUid) return;
+  const ref = doc(db, 'groups', groupId);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) return;
+    const g = mapGroupDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (g.leaderUid !== leaderUid) throw new Error('Only the leader can kick members.');
+    const nextMembers = g.members.filter((m) => m.uid !== targetUid);
+    tx.update(ref, {
+      memberUids: nextMembers.map((m) => m.uid),
+      members: nextMembers,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+export async function syncMemberClassInGroup(
+  group: PlayerGroup,
+  uid: string,
+  username: string,
+  role: PlayerRole,
+  classId: ClassId
+): Promise<void> {
+  const cleanName = sanitizeUsername(username);
+  const current = group.members.find((m) => m.uid === uid);
+  if (!current) return;
+  if (current.classId === classId && current.username === cleanName && current.role === role) return;
+  if (group.leaderUid !== uid) return;
+
+  const nextMembers = group.members.map((m) =>
+    m.uid === uid ? { ...m, username: cleanName, role, classId } : m
+  );
+  try {
+    await updateDoc(doc(db, 'groups', group.id), {
+      leaderName: cleanName,
+      members: nextMembers,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-critical cosmetic sync
+  }
+}
+
+export function subscribeGlobalChat(onUpdate: (messages: ChatMessageEntry[]) => void): Unsubscribe {
+  const q = query(collection(db, 'chatMessages'), where('roomKey', '==', 'global'), limit(60));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ChatMessageEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const senderUid = String(data.senderUid ?? '');
+          const ch: ChatChannel =
+            data.channel === 'trade'
+              ? 'trade'
+              : data.channel === 'announcement'
+              ? 'announcement'
+              : 'world';
+          return {
+            id: d.id,
+            channel: ch,
+            senderUid,
+            senderName: sanitizeUsername(typeof data.senderName === 'string' ? data.senderName : 'Player'),
+            senderRole: normalizePlayerRole(data.senderRole, senderUid),
+            text: String(data.text ?? '').slice(0, 240),
+            createdAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+          };
+        })
+        .reverse(); // reverse descending-ID query back to chronological ascending order
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Global chat listener error:', err);
+    }
+  );
+}
+
+export function subscribeGroupChat(
+  groupId: string,
+  channel: 'party' | 'raid',
+  onUpdate: (messages: ChatMessageEntry[]) => void
+): Unsubscribe {
+  const q = query(collection(db, 'groups', groupId, 'messages'), limit(60));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ChatMessageEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const senderUid = String(data.senderUid ?? '');
+          return {
+            id: d.id,
+            channel,
+            senderUid,
+            senderName: sanitizeUsername(typeof data.senderName === 'string' ? data.senderName : 'Player'),
+            senderRole: normalizePlayerRole(data.senderRole, senderUid),
+            text: String(data.text ?? '').slice(0, 240),
+            createdAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+          };
+        })
+        .reverse();
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Group chat listener error:', err);
+    }
+  );
+}
+
+export async function sendChatMessage(params: {
+  channel: 'world' | 'trade' | 'party' | 'raid' | 'announcement';
+  groupId?: string | null;
+  senderUid: string;
+  senderName: string;
+  senderRole: PlayerRole;
+  text: string;
+}): Promise<void> {
+  const cleanText = params.text.trim().slice(0, 240);
+  if (!cleanText) return;
+  const msgId = makeRevTimeId('m');
+  const senderName = sanitizeUsername(params.senderName);
+  const senderRole = normalizePlayerRole(params.senderRole, params.senderUid);
+
+  if (params.channel === 'party' || params.channel === 'raid') {
+    if (!params.groupId) throw new Error(`Join a ${params.channel} first.`);
+    await setDoc(doc(db, 'groups', params.groupId, 'messages', msgId), {
+      id: msgId,
+      channel: params.channel,
+      roomKey: params.groupId,
+      senderUid: params.senderUid,
+      senderName,
+      senderRole,
+      text: cleanText,
+      createdAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  await setDoc(doc(db, 'chatMessages', msgId), {
+    id: msgId,
+    channel: params.channel,
+    roomKey: 'global',
+    senderUid: params.senderUid,
+    senderName,
+    senderRole,
+    text: cleanText,
+    createdAt: serverTimestamp(),
+  });
+}
+
+export function subscribeWhispers(
+  myUid: string,
+  onUpdate: (whispers: WhisperEntry[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'whispers'),
+    where('participants', 'array-contains', myUid),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: WhisperEntry[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const fromUid = String(data.fromUid ?? '');
+          return {
+            id: d.id,
+            participants: Array.isArray(data.participants)
+              ? data.participants.filter((u): u is string => typeof u === 'string')
+              : [],
+            fromUid,
+            fromUsername: sanitizeUsername(typeof data.fromUsername === 'string' ? data.fromUsername : 'Player'),
+            fromRole: normalizePlayerRole(data.fromRole, fromUid),
+            toUid: String(data.toUid ?? ''),
+            toUsername: sanitizeUsername(typeof data.toUsername === 'string' ? data.toUsername : 'Player'),
+            text: String(data.text ?? '').slice(0, 240),
+            createdAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+          };
+        })
+        .reverse();
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Whisper listener error:', err);
+    }
+  );
+}
+
+export async function sendWhisperMessage(params: {
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  toUid: string;
+  toUsername: string;
+  text: string;
+}): Promise<void> {
+  const cleanText = params.text.trim().slice(0, 240);
+  if (!cleanText) return;
+  if (params.fromUid === params.toUid) {
+    throw new Error('You cannot whisper yourself.');
+  }
+  const targetSettings = await getSocialSettings(params.toUid);
+  if (!targetSettings.allowWhispers) {
+    throw new Error(`${sanitizeUsername(params.toUsername)} has whispers turned off.`);
+  }
+  const whisperId = makeRevTimeId('w');
+  await setDoc(doc(db, 'whispers', whisperId), {
+    id: whisperId,
+    participants: [params.fromUid, params.toUid],
+    fromUid: params.fromUid,
+    fromUsername: sanitizeUsername(params.fromUsername),
+    fromRole: normalizePlayerRole(params.fromRole, params.fromUid),
+    toUid: params.toUid,
+    toUsername: sanitizeUsername(params.toUsername),
+    text: cleanText,
+    createdAt: serverTimestamp(),
+  });
+}
+
+function mapTradeDoc(id: string, data: Record<string, unknown>): TradeSession {
+  const fromUid = String(data.fromUid ?? '');
+  const toUid = String(data.toUid ?? '');
+  const rawStatus = String(data.status ?? 'pending');
+  const status: TradeStatus =
+    rawStatus === 'active' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'declined'
+      ? rawStatus
+      : 'pending';
+
+  const cleanSlots = (raw: unknown): number[] =>
+    Array.isArray(raw)
+      ? raw
+          .filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 7)
+          .slice(0, 8)
+      : [];
+
+  const cleanIds = (raw: unknown): string[] =>
+    Array.isArray(raw)
+      ? raw.filter((s): s is string => typeof s === 'string' && s.length > 0 && s.length <= 48).slice(0, 8)
+      : [];
+
+  return {
+    id,
+    participantUids: Array.isArray(data.participantUids)
+      ? data.participantUids.filter((u): u is string => typeof u === 'string')
+      : [fromUid, toUid],
+    fromUid,
+    fromUsername: sanitizeUsername(typeof data.fromUsername === 'string' ? data.fromUsername : 'Player'),
+    fromRole: normalizePlayerRole(data.fromRole, fromUid),
+    toUid,
+    toUsername: sanitizeUsername(typeof data.toUsername === 'string' ? data.toUsername : 'Player'),
+    toRole: normalizePlayerRole(data.toRole, toUid),
+    status,
+    fromOfferSlots: cleanSlots(data.fromOfferSlots),
+    fromOfferItemIds: cleanIds(data.fromOfferItemIds),
+    toOfferSlots: cleanSlots(data.toOfferSlots),
+    toOfferItemIds: cleanIds(data.toOfferItemIds),
+    fromAccepted: data.fromAccepted === true,
+    toAccepted: data.toAccepted === true,
+    fromApplied: data.fromApplied === true,
+    toApplied: data.toApplied === true,
+    createdAtMs: data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now(),
+    updatedAtMs: data.updatedAt instanceof Timestamp ? data.updatedAt.toMillis() : Date.now(),
+  };
+}
+
+export function subscribeMyTrades(
+  myUid: string,
+  onUpdate: (trades: TradeSession[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'trades'),
+    where('participantUids', 'array-contains', myUid),
+    limit(15)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => mapTradeDoc(d.id, d.data() as Record<string, unknown>));
+      list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Trade listener error:', err);
+    }
+  );
+}
+
+export async function createTradeRequest(params: {
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  toUid: string;
+  toUsername: string;
+  toRole: PlayerRole;
+}): Promise<TradeSession> {
+  if (params.fromUid === params.toUid) {
+    throw new Error('You cannot trade with yourself.');
+  }
+  const targetSettings = await getSocialSettings(params.toUid);
+  if (!targetSettings.allowTrades) {
+    throw new Error(`${sanitizeUsername(params.toUsername)} has trades turned off.`);
+  }
+  const tradeId = `tr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const payload = {
+    id: tradeId,
+    participantUids: [params.fromUid, params.toUid],
+    fromUid: params.fromUid,
+    fromUsername: sanitizeUsername(params.fromUsername),
+    fromRole: normalizePlayerRole(params.fromRole, params.fromUid),
+    toUid: params.toUid,
+    toUsername: sanitizeUsername(params.toUsername),
+    toRole: normalizePlayerRole(params.toRole, params.toUid),
+    status: 'pending' as TradeStatus,
+    fromOfferSlots: [] as number[],
+    fromOfferItemIds: [] as string[],
+    toOfferSlots: [] as number[],
+    toOfferItemIds: [] as string[],
+    fromAccepted: false,
+    toAccepted: false,
+    fromApplied: false,
+    toApplied: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await setDoc(doc(db, 'trades', tradeId), payload);
+  return {
+    ...payload,
+    createdAtMs: Date.now(),
+    updatedAtMs: Date.now(),
+  };
+}
+
+export async function respondToTradeRequest(tradeId: string, accept: boolean): Promise<void> {
+  await updateDoc(doc(db, 'trades', tradeId), {
+    status: accept ? 'active' : 'declined',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function cancelTradeSession(tradeId: string): Promise<void> {
+  await updateDoc(doc(db, 'trades', tradeId), {
+    status: 'cancelled',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function updateTradeOffer(params: {
+  tradeId: string;
+  side: 'from' | 'to';
+  offerSlots: number[];
+  offerItemIds: string[];
+}): Promise<void> {
+  const ref = doc(db, 'trades', params.tradeId);
+  if (params.side === 'from') {
+    await updateDoc(ref, {
+      fromOfferSlots: params.offerSlots.slice(0, 8),
+      fromOfferItemIds: params.offerItemIds.slice(0, 8),
+      fromAccepted: false,
+      toAccepted: false,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await updateDoc(ref, {
+      toOfferSlots: params.offerSlots.slice(0, 8),
+      toOfferItemIds: params.offerItemIds.slice(0, 8),
+      fromAccepted: false,
+      toAccepted: false,
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
+export async function setTradeAccepted(params: {
+  tradeId: string;
+  side: 'from' | 'to';
+  accept: boolean;
+}): Promise<TradeStatus> {
+  const ref = doc(db, 'trades', params.tradeId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists()) throw new Error('Trade session no longer exists.');
+    const cur = mapTradeDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (cur.status !== 'active') {
+      return cur.status;
+    }
+    const nextFromAccepted = params.side === 'from' ? params.accept : cur.fromAccepted;
+    const nextToAccepted = params.side === 'to' ? params.accept : cur.toAccepted;
+    const nextStatus: TradeStatus = nextFromAccepted && nextToAccepted ? 'completed' : 'active';
+
+    if (params.side === 'from') {
+      tx.update(ref, {
+        fromAccepted: nextFromAccepted,
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.update(ref, {
+        toAccepted: nextToAccepted,
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return nextStatus;
+  });
+}
+
+export async function markTradeApplied(tradeId: string, side: 'from' | 'to'): Promise<void> {
+  const ref = doc(db, 'trades', tradeId);
+  if (side === 'from') {
+    await updateDoc(ref, { fromApplied: true, updatedAt: serverTimestamp() });
+  } else {
+    await updateDoc(ref, { toApplied: true, updatedAt: serverTimestamp() });
   }
 }

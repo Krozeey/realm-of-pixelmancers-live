@@ -342,7 +342,7 @@ export const QuickSellModal: React.FC<QuickSellModalProps> = ({
               </div>
 
               {/* Hovered item info */}
-              <div className="min-h-[48px] bg-[#0a0c12] border border-[#202638] px-2.5 py-2 text-xs">
+              <div className="h-[52px] overflow-hidden bg-[#0a0c12] border border-[#202638] px-2.5 py-2 text-xs">
                 {hoveredItem ? (
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0">

@@ -12,6 +12,7 @@ import {
   EnemyKind,
   EquipmentLoadout,
   FloatingText,
+  FortressInfo,
   GamePhase,
   GraveMarker,
   HudSnapshot,
@@ -48,13 +49,16 @@ export interface EnginePersistenceCallbacks {
   onBestFameChanged?: (bestFame: number) => void;
   onUsernameChanged?: (username: string) => void;
   onNpcInteract?: (actionId: NpcActionId) => void;
+  onGameEvent?: (event: { text: string; color?: string; rareDrop?: boolean }) => void;
 }
 
 interface RemotePlayerState {
   peerId: string;
+  uid?: string;
   username: string;
   classId: ClassId;
   zone: string;
+  region?: string;
   targetX: number;
   targetY: number;
   vx: number;
@@ -63,10 +67,13 @@ interface RemotePlayerState {
   renderY: number;
   hp: number;
   maxHp: number;
+  mp: number;
+  maxMp: number;
   facingAngle: number;
   walkAnimTimer: number;
   lastTimestamp: number;
   lastPacketMs: number;
+  isAdmin: boolean;
 }
 
 const ZONE_ORDER: Record<ZoneId, number> = {
@@ -184,6 +191,9 @@ export class GameEngine {
   private respawnTimer = 0;
   private hudSyncTimer = 0;
   private animTime = 0;
+  private accountUid: string | null = null;
+  private isAdmin = false;
+  private adminGodMode = false;
 
   // Callbacks to React UI
   private onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -233,20 +243,29 @@ export class GameEngine {
     this.emitHud();
   }
 
+  public setAccountUid(uid: string | null) {
+    this.accountUid = uid;
+  }
+
   public getLocalNetworkState(): PeerStatePayload | null {
     if (this.phase !== 'PLAYING') return null;
     const total = this.getTotalStats();
     return {
+      uid: this.accountUid ?? undefined,
       x: Math.round(this.px * 10) / 10,
       y: Math.round(this.py * 10) / 10,
       vx: Math.round(this.pvx * 10) / 10,
       vy: Math.round(this.pvy * 10) / 10,
       hp: Math.max(0, Math.ceil(this.hp)),
       maxHp: Math.max(1, total.maxHp),
+      mp: Math.max(0, Math.ceil(this.mp)),
+      maxMp: Math.max(1, total.maxMp),
       class: this.classId,
       username: this.username,
       zone: this.activeMap.id,
+      region: this.getRegionLabel(),
       timestamp: Date.now(),
+      isAdmin: this.isAdmin,
     };
   }
 
@@ -280,21 +299,28 @@ export class GameEngine {
         existing.renderX = payload.x;
         existing.renderY = payload.y;
       }
+      existing.uid = payload.uid ?? existing.uid;
       existing.hp = Math.max(0, payload.hp);
       existing.maxHp = Math.max(1, payload.maxHp);
+      existing.mp = payload.mp !== undefined ? Math.max(0, payload.mp) : existing.mp;
+      existing.maxMp = payload.maxMp !== undefined ? Math.max(1, payload.maxMp) : existing.maxMp;
       existing.classId = payload.class;
       existing.username = payload.username;
       existing.zone = payload.zone;
+      existing.region = payload.region ?? existing.region;
       existing.lastTimestamp = payload.timestamp;
       existing.lastPacketMs = now;
+      existing.isAdmin = payload.isAdmin === true;
       return;
     }
 
     this.remotePlayers.set(peerId, {
       peerId,
+      uid: payload.uid,
       username: payload.username,
       classId: payload.class,
       zone: payload.zone,
+      region: payload.region,
       targetX: payload.x,
       targetY: payload.y,
       vx: payload.vx,
@@ -303,10 +329,13 @@ export class GameEngine {
       renderY: payload.y,
       hp: Math.max(0, payload.hp),
       maxHp: Math.max(1, payload.maxHp),
+      mp: payload.mp !== undefined ? Math.max(0, payload.mp) : 100,
+      maxMp: payload.maxMp !== undefined ? Math.max(1, payload.maxMp) : 100,
       facingAngle: Math.hypot(payload.vx, payload.vy) > 5 ? Math.atan2(payload.vy, payload.vx) : 0,
       walkAnimTimer: 0,
       lastTimestamp: payload.timestamp,
       lastPacketMs: now,
+      isAdmin: payload.isAdmin === true,
     });
   }
 
@@ -318,7 +347,212 @@ export class GameEngine {
     this.remotePlayers.clear();
   }
 
+  public setIsAdmin(enabled: boolean) {
+    this.isAdmin = enabled;
+    if (!enabled) {
+      this.adminGodMode = false;
+    }
+  }
+
+  public setAdminGodMode(enabled: boolean) {
+    this.adminGodMode = enabled;
+    if (enabled) {
+      const total = this.getTotalStats();
+      this.hp = total.maxHp;
+      this.mp = total.maxMp;
+    }
+    this.emitHud();
+  }
+
+  public getAdminGodMode(): boolean {
+    return this.adminGodMode;
+  }
+
+  public getRealmFortresses(): FortressInfo[] {
+    return this.realmMap.fortresses;
+  }
+
+  public getPlayerTileCoords(): { tx: number; ty: number } {
+    return {
+      tx: Math.floor(this.px / TILE_SIZE),
+      ty: Math.floor(this.py / TILE_SIZE),
+    };
+  }
+
+  public adminGiveItem(item: ItemDefinition): boolean {
+    if (this.phase !== 'PLAYING') return false;
+    if (this.addItemToInventory(item)) {
+      retroAudio.playPotion();
+      this.spawnFloatingText(this.px, this.py - 20, `+${item.name}`, '#facc15', 1.0);
+      return true;
+    }
+    this.adminSpawnBag('purple', [item]);
+    return false;
+  }
+
+  public adminSpawnBag(tier: BagTier, items: ItemDefinition[]) {
+    if (this.phase !== 'PLAYING' || items.length === 0) return;
+    const offsetAng = Math.random() * Math.PI * 2;
+    const offsetDist = 14;
+    let bx = this.px + Math.cos(offsetAng) * offsetDist;
+    let by = this.py + Math.sin(offsetAng) * offsetDist;
+    if (this.isSolidAtWorld(bx, by, 8)) {
+      bx = this.px;
+      by = this.py;
+    }
+    this.spawnLootBag(bx, by, tier, items.slice(0, 8));
+    retroAudio.playLootDrop(tier === 'white' || tier === 'blue');
+    this.spawnFloatingText(
+      bx,
+      by - 20,
+      `Spawned ${tier.toUpperCase()} BAG`,
+      tier === 'white' ? '#f8fafc' : tier === 'blue' ? '#38bdf8' : '#c084fc',
+      1.05
+    );
+    this.emitHud();
+  }
+
+  public adminRefillVitalsAndPotions() {
+    if (this.phase !== 'PLAYING') return;
+    const total = this.getTotalStats();
+    this.hp = total.maxHp;
+    this.mp = total.maxMp;
+    this.hpPotions = this.maxPotions;
+    this.mpPotions = this.maxPotions;
+    retroAudio.playPotion();
+    this.spawnFloatingText(this.px, this.py - 22, 'VITALS & POTS FULL', '#34d399', 1.05);
+    this.saveActiveCharacter();
+    this.emitHud();
+  }
+
+  public adminLevelUp(levels = 1) {
+    if (this.phase !== 'PLAYING') return;
+    let remaining = Math.max(1, levels);
+    while (this.level < 20 && remaining > 0) {
+      const req = xpRequiredForLevel(this.level);
+      this.grantXp(Math.max(1, req - this.xp), this.px, this.py);
+      remaining--;
+    }
+    this.saveActiveCharacter();
+    this.emitHud();
+  }
+
+  public adminResetLevel() {
+    if (this.phase !== 'PLAYING') return;
+    const starter = CLASSES[this.classId].startingStats;
+    this.level = 1;
+    this.xp = 0;
+    this.totalXp = 0;
+    this.baseStats = { ...starter };
+    const total = this.getTotalStats();
+    this.hp = total.maxHp;
+    this.mp = total.maxMp;
+    retroAudio.playPotion();
+    this.spawnFloatingText(this.px, this.py - 22, 'LEVEL RESET TO 1', '#f87171', 1.1);
+    this.saveActiveCharacter();
+    this.emitHud();
+  }
+
+  public adminTeleportToLocation(opts: {
+    mapId: MapId;
+    tileX?: number;
+    tileY?: number;
+    realmZone?: 'BEACH' | 'LOWLANDS' | 'HIGHLANDS' | 'GODLANDS';
+    fortressIndex?: number;
+  }) {
+    if (this.phase !== 'PLAYING') return;
+    const mapById: Record<MapId, GameMap> = {
+      TUTORIAL: this.tutorialMap,
+      NEXUS: this.nexusMap,
+      REALM: this.realmMap,
+      VAULT: this.vaultMap,
+      AUCTION: this.auctionMap,
+      HOUSING: this.housingMap,
+    };
+    const targetMap = mapById[opts.mapId];
+    if (!targetMap) return;
+
+    let destX = targetMap.spawnX;
+    let destY = targetMap.spawnY;
+    let banner = `${targetMap.id} TELEPORT`;
+
+    if (opts.mapId === 'REALM' && opts.fortressIndex !== undefined) {
+      const f = this.realmMap.fortresses[opts.fortressIndex];
+      if (f) {
+        const ty = Math.min(targetMap.size - 5, f.cy + f.halfSize - 2);
+        destX = (f.cx + 0.5) * TILE_SIZE;
+        destY = (ty + 0.5) * TILE_SIZE;
+        banner = f.name;
+      }
+    } else if (opts.mapId === 'REALM' && opts.realmZone) {
+      const biomeCode =
+        opts.realmZone === 'BEACH'
+          ? 1
+          : opts.realmZone === 'LOWLANDS'
+          ? 2
+          : opts.realmZone === 'HIGHLANDS'
+          ? 3
+          : 4;
+      const cx = Math.floor(targetMap.size / 2);
+      const startY =
+        opts.realmZone === 'GODLANDS'
+          ? cx
+          : opts.realmZone === 'HIGHLANDS'
+          ? Math.floor(cx + targetMap.size * 0.18)
+          : opts.realmZone === 'LOWLANDS'
+          ? Math.floor(cx + targetMap.size * 0.30)
+          : Math.floor(targetMap.spawnY / TILE_SIZE);
+
+      let found = false;
+      for (let r = 0; r < 65 && !found; r++) {
+        for (let dy = -r; dy <= r && !found; dy++) {
+          for (let dx = -r; dx <= r && !found; dx++) {
+            const tx = cx + dx;
+            const ty = startY + dy;
+            if (tx < 5 || ty < 5 || tx >= targetMap.size - 5 || ty >= targetMap.size - 5) continue;
+            const idx = ty * targetMap.size + tx;
+            if (
+              targetMap.biomes[idx] === biomeCode &&
+              targetMap.solid[idx] === 0 &&
+              targetMap.tiles[idx] !== TileKind.GODLAND_LAVA
+            ) {
+              destX = (tx + 0.5) * TILE_SIZE;
+              destY = (ty + 0.5) * TILE_SIZE;
+              found = true;
+            }
+          }
+        }
+      }
+      banner = `Realm: ${opts.realmZone}`;
+    } else if (opts.tileX !== undefined && opts.tileY !== undefined) {
+      const tx = Math.max(1, Math.min(targetMap.size - 2, Math.floor(opts.tileX)));
+      const ty = Math.max(1, Math.min(targetMap.size - 2, Math.floor(opts.tileY)));
+      destX = (tx + 0.5) * TILE_SIZE;
+      destY = (ty + 0.5) * TILE_SIZE;
+      banner = `${targetMap.id} (${tx}, ${ty})`;
+    }
+
+    retroAudio.playTeleport();
+    this.teleportFlash = 0.35;
+    this.projectiles = [];
+    this.bags = [];
+    this.activeMap = targetMap;
+    this.tileCacheCanvas = null;
+    this.px = destX;
+    this.py = destY;
+    this.pvx = 0;
+    this.pvy = 0;
+    this.camX = destX;
+    this.camY = destY;
+    this.spawnFloatingText(this.px, this.py - 20, banner, '#facc15', 1.15);
+    this.revealExplored();
+    this.saveActiveCharacter();
+    this.emitHud();
+  }
+
   public resetToTitle() {
+    this.isAdmin = false;
+    this.adminGodMode = false;
     this.clearInputs();
     this.activeCharacterId = null;
     this.bestFame = 0;
@@ -732,6 +966,20 @@ export class GameEngine {
     return this.getCurrentZone();
   }
 
+  public getRegionLabel(): string {
+    if (this.activeMap.id === 'TUTORIAL') return 'Tutorial';
+    if (this.activeMap.id === 'NEXUS') return 'Nexus';
+    if (this.activeMap.id === 'VAULT') return 'Vault';
+    if (this.activeMap.id === 'AUCTION') return 'Auction House';
+    if (this.activeMap.id === 'HOUSING') return 'Housing';
+    const z = this.getCurrentZone();
+    if (z === 'BEACH') return 'Beach';
+    if (z === 'LOWLANDS') return 'Lowlands';
+    if (z === 'HIGHLANDS') return 'Highlands';
+    if (z === 'GODLANDS') return 'Godrealm';
+    return 'Realm';
+  }
+
   private computeFame(): number {
     const gearBonus =
       (this.equipment.weapon?.fameBonus ?? 0) +
@@ -834,6 +1082,28 @@ export class GameEngine {
     if (button === 0) {
       this.mouseDown = false;
     }
+  }
+
+  public findRemotePlayerAtScreenPos(
+    sx: number,
+    sy: number
+  ): { uid: string; username: string; isAdmin: boolean } | null {
+    if (this.phase !== 'PLAYING') return null;
+    let best: { uid: string; username: string; isAdmin: boolean; dist: number } | null = null;
+    for (const rp of this.remotePlayers.values()) {
+      if (rp.zone !== this.activeMap.id) continue;
+      if (!rp.uid || rp.uid === this.accountUid) continue;
+      const rsc = this.worldToScreen(rp.renderX, rp.renderY);
+      const dx = sx - rsc.x;
+      const dy = sy - rsc.y;
+      if (Math.abs(dx) <= 24 && dy >= -28 && dy <= 24) {
+        const dist = Math.hypot(dx, dy);
+        if (!best || dist < best.dist) {
+          best = { uid: rp.uid, username: rp.username, isAdmin: rp.isAdmin, dist };
+        }
+      }
+    }
+    return best ? { uid: best.uid, username: best.username, isAdmin: best.isAdmin } : null;
   }
 
   public toggleOffCenterCamera() {
@@ -1037,6 +1307,85 @@ export class GameEngine {
     this.spawnFloatingText(this.px, this.py - 22, 'NEXUS!', '#38bdf8', 1.25);
     this.saveActiveCharacter();
     this.emitHud();
+  }
+
+  public teleportToTeammate(opts: {
+    mapId: MapId;
+    x?: number;
+    y?: number;
+    tx?: number;
+    ty?: number;
+    targetName: string;
+  }): boolean {
+    if (this.phase !== 'PLAYING') return false;
+    if (this.activeMap.id === 'TUTORIAL' && !this.tutorialCleared && opts.mapId !== 'TUTORIAL') {
+      this.spawnFloatingText(this.px, this.py - 22, 'Complete Tutorial first!', '#f87171', 1.05);
+      return false;
+    }
+    const mapById: Record<MapId, GameMap> = {
+      TUTORIAL: this.tutorialMap,
+      NEXUS: this.nexusMap,
+      REALM: this.realmMap,
+      VAULT: this.vaultMap,
+      AUCTION: this.auctionMap,
+      HOUSING: this.housingMap,
+    };
+    const targetMap = mapById[opts.mapId];
+    if (!targetMap) return false;
+
+    const minPx = TILE_SIZE * 1.5;
+    const maxPx = (targetMap.size - 1.5) * TILE_SIZE;
+    let destX = targetMap.spawnX;
+    let destY = targetMap.spawnY;
+
+    if (opts.x !== undefined && opts.y !== undefined && Number.isFinite(opts.x) && Number.isFinite(opts.y)) {
+      destX = Math.max(minPx, Math.min(maxPx, opts.x));
+      destY = Math.max(minPx, Math.min(maxPx, opts.y));
+    } else if (opts.tx !== undefined && opts.ty !== undefined && Number.isFinite(opts.tx) && Number.isFinite(opts.ty)) {
+      const baseTx = Math.max(1, Math.min(targetMap.size - 2, Math.floor(opts.tx)));
+      const baseTy = Math.max(1, Math.min(targetMap.size - 2, Math.floor(opts.ty)));
+      destX = (baseTx + 0.5) * TILE_SIZE;
+      destY = (baseTy + 0.5) * TILE_SIZE;
+      const baseIdx = baseTy * targetMap.size + baseTx;
+      if (targetMap.solid[baseIdx] !== 0) {
+        let found = false;
+        for (let r = 1; r <= 4 && !found; r++) {
+          for (let dy = -r; dy <= r && !found; dy++) {
+            for (let dx = -r; dx <= r && !found; dx++) {
+              const cx = baseTx + dx;
+              const cy = baseTy + dy;
+              if (cx < 1 || cy < 1 || cx >= targetMap.size - 1 || cy >= targetMap.size - 1) continue;
+              if (targetMap.solid[cy * targetMap.size + cx] === 0) {
+                destX = (cx + 0.5) * TILE_SIZE;
+                destY = (cy + 0.5) * TILE_SIZE;
+                found = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const switchingMap = targetMap.id !== this.activeMap.id;
+    retroAudio.playTeleport();
+    this.teleportFlash = 0.35;
+    if (switchingMap) {
+      this.projectiles = [];
+      this.bags = [];
+      this.activeMap = targetMap;
+      this.tileCacheCanvas = null;
+    }
+    this.px = destX;
+    this.py = destY;
+    this.pvx = 0;
+    this.pvy = 0;
+    this.camX = destX;
+    this.camY = destY;
+    this.spawnFloatingText(this.px, this.py - 22, `TP -> ${opts.targetName}`, '#38bdf8', 1.15);
+    this.revealExplored();
+    this.saveActiveCharacter();
+    this.emitHud();
+    return true;
   }
 
   public useHpPotion(): boolean {
@@ -1293,6 +1642,25 @@ export class GameEngine {
     const emptyIdx = this.inventory.findIndex((x) => x === null);
     if (emptyIdx === -1) return false;
     this.inventory[emptyIdx] = item;
+    this.saveActiveCharacter();
+    this.emitHud();
+    return true;
+  }
+
+  public executeTradeSwap(removeIndices: number[], addItems: ItemDefinition[]): boolean {
+    const removeSet = new Set(
+      removeIndices.filter((i) => Number.isInteger(i) && i >= 0 && i < this.inventory.length)
+    );
+    const nextInv = this.inventory.map((slot, idx) => (removeSet.has(idx) ? null : slot));
+    const freeCount = nextInv.filter((x) => x === null).length;
+    if (freeCount < addItems.length) {
+      return false;
+    }
+    for (const item of addItems) {
+      const idx = nextInv.findIndex((x) => x === null);
+      if (idx !== -1) nextInv[idx] = item;
+    }
+    this.inventory = nextInv;
     this.saveActiveCharacter();
     this.emitHud();
     return true;
@@ -2415,6 +2783,10 @@ export class GameEngine {
         // Enemy bullet hitting player
         const dist = Math.hypot(p.x - this.px, p.y - this.py);
         if (dist <= 9 + p.radius) {
+          if (this.adminGodMode) {
+            this.projectiles.splice(i, 1);
+            continue;
+          }
           const actualDmg = Math.max(Math.ceil(p.damage * 0.15), p.damage - playerDef);
           this.hp -= actualDmg;
           this.playerHitFlash = 0.15;
@@ -2683,6 +3055,29 @@ export class GameEngine {
         drops.push(getItem(Math.random() < 0.5 ? 'hp_potion' : 'mp_potion'));
       }
       this.spawnLootBag(e.x, e.y, tier, drops);
+      const itemList = drops.map((d) => `${d.name} (${d.tier})`).join(', ');
+      const bagLabel =
+        tier === 'white'
+          ? 'White Bag'
+          : tier === 'blue'
+          ? 'Blue Bag'
+          : tier === 'purple'
+          ? 'Purple Bag'
+          : 'Brown Bag';
+      const eventColor =
+        tier === 'white'
+          ? '#f8fafc'
+          : tier === 'blue'
+          ? '#38bdf8'
+          : tier === 'purple'
+          ? '#c084fc'
+          : '#d97706';
+      const isRareDrop = tier === 'white' || tier === 'blue' || droppedT4;
+      this.persistence.onGameEvent?.({
+        text: `${e.name} dropped ${bagLabel}: ${itemList}`,
+        color: eventColor,
+        rareDrop: isRareDrop,
+      });
       retroAudio.playLootDrop(tier === 'blue' || tier === 'white');
       if (tier === 'white') {
         this.spawnFloatingText(e.x, e.y - 34, 'WHITE BAG!', '#f8fafc', 1.25);
@@ -3010,6 +3405,7 @@ export class GameEngine {
       zone: this.getCurrentZone(),
       mapId: this.activeMap.id,
       roomLabel: this.getRoomLabel(),
+      regionLabel: this.getRegionLabel(),
       activeCharacterId: this.activeCharacterId,
       username: this.username,
       gold: this.gold,
@@ -3042,6 +3438,21 @@ export class GameEngine {
       tutorialCleared: this.tutorialCleared,
       tutorialHint: this.getTutorialHint(),
       cloaked: this.cloakTimer > 0,
+      remoteVitals: Array.from(this.remotePlayers.values())
+        .filter((rp) => Boolean(rp.uid))
+        .map((rp) => ({
+          uid: rp.uid as string,
+          username: rp.username,
+          classId: rp.classId,
+          hp: rp.hp,
+          maxHp: rp.maxHp,
+          mp: rp.mp,
+          maxMp: rp.maxMp,
+          zone: rp.zone,
+          region: rp.region,
+          x: rp.targetX,
+          y: rp.targetY,
+        })),
     });
   }
 
@@ -3409,13 +3820,14 @@ export class GameEngine {
             ctx.fill();
           }
 
-          // Username plate above character
-          ctx.font = 'bold 11px ui-monospace, monospace';
-          ctx.textAlign = 'center';
-          ctx.fillStyle = '#090b10';
-          ctx.fillText(this.username, Math.round(psc.x + 1 + shakeX), Math.round(psc.y - 21 + shakeY));
-          ctx.fillStyle = this.cloakTimer > 0 ? '#94a3b8' : '#f8fafc';
-          ctx.fillText(this.username, Math.round(psc.x + shakeX), Math.round(psc.y - 22 + shakeY));
+          this.renderPlayerNameplate(
+            ctx,
+            psc.x + shakeX,
+            psc.y + shakeY,
+            this.username,
+            this.cloakTimer > 0 ? '#94a3b8' : '#f8fafc',
+            this.isAdmin
+          );
 
           // Compact Player HP bar right beneath character
           const total = this.getTotalStats();
@@ -3471,13 +3883,14 @@ export class GameEngine {
               ctx.restore();
             }
 
-            // Username above remote player's head
-            ctx.font = 'bold 11px ui-monospace, monospace';
-            ctx.textAlign = 'center';
-            ctx.fillStyle = '#090b10';
-            ctx.fillText(rp.username, Math.round(rsc.x + 1 + shakeX), Math.round(rsc.y - 21 + shakeY));
-            ctx.fillStyle = '#38bdf8';
-            ctx.fillText(rp.username, Math.round(rsc.x + shakeX), Math.round(rsc.y - 22 + shakeY));
+            this.renderPlayerNameplate(
+              ctx,
+              rsc.x + shakeX,
+              rsc.y + shakeY,
+              rp.username,
+              '#38bdf8',
+              rp.isAdmin
+            );
 
             // Compact remote HP bar
             const bw = 28;
@@ -3611,6 +4024,72 @@ export class GameEngine {
       ctx.lineTo(this.mouseScreenX, this.mouseScreenY + 12);
       ctx.stroke();
     }
+  }
+
+  private renderPlayerNameplate(
+    ctx: CanvasRenderingContext2D,
+    sx: number,
+    sy: number,
+    username: string,
+    nameColor: string,
+    isAdmin: boolean
+  ) {
+    const cx = Math.round(sx);
+    const cy = Math.round(sy);
+
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 11px ui-monospace, monospace';
+    ctx.fillStyle = '#090b10';
+    ctx.fillText(username, cx + 1, cy - 21);
+    ctx.fillStyle = nameColor;
+    ctx.fillText(username, cx, cy - 22);
+
+    if (!isAdmin) return;
+
+    // Gold "ADMIN" label directly above the player's name
+    ctx.font = 'bold 9px ui-monospace, monospace';
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#090b10';
+    ctx.strokeText('ADMIN', cx, cy - 33);
+    ctx.fillStyle = '#facc15';
+    ctx.fillText('ADMIN', cx, cy - 33);
+
+    // Crisp pixel-art yellow crown above ADMIN
+    const kx = cx - 6;
+    const ky = cy - 50;
+
+    // Dark pixel outline
+    ctx.fillStyle = '#090b10';
+    ctx.fillRect(kx - 1, ky + 4, 15, 5);
+    ctx.fillRect(kx - 1, ky + 1, 4, 6);
+    ctx.fillRect(kx + 4, ky - 1, 5, 8);
+    ctx.fillRect(kx + 10, ky + 1, 4, 6);
+
+    // Gold crown body
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(kx, ky + 5, 13, 3);
+    ctx.fillRect(kx, ky + 2, 2, 3);
+    ctx.fillRect(kx + 5, ky, 3, 5);
+    ctx.fillRect(kx + 11, ky + 2, 2, 3);
+    ctx.fillRect(kx + 2, ky + 4, 9, 1);
+
+    // Bright yellow crown highlights
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(kx, ky + 2, 1, 1);
+    ctx.fillRect(kx + 6, ky, 1, 1);
+    ctx.fillRect(kx + 12, ky + 2, 1, 1);
+    ctx.fillRect(kx + 1, ky + 5, 11, 1);
+
+    // Deeper gold bottom trim
+    ctx.fillStyle = '#ca8a04';
+    ctx.fillRect(kx, ky + 7, 13, 1);
+
+    // Crown jewels (ruby center + sky-blue side gems)
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(kx + 6, ky + 6, 1, 1);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(kx + 2, ky + 6, 1, 1);
+    ctx.fillRect(kx + 10, ky + 6, 1, 1);
   }
 
   private renderProjectile(

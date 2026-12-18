@@ -255,6 +255,7 @@ export interface HudSnapshot {
   zone: ZoneId;
   mapId: MapId;
   roomLabel: string;
+  regionLabel: string;
   activeCharacterId: string | null;
   username: string;
   gold: number;
@@ -287,6 +288,21 @@ export interface HudSnapshot {
   tutorialCleared: boolean;
   tutorialHint: string;
   cloaked: boolean;
+  remoteVitals: RemotePlayerVitals[];
+}
+
+export interface RemotePlayerVitals {
+  uid: string;
+  username: string;
+  classId: ClassId;
+  hp: number;
+  maxHp: number;
+  mp: number;
+  maxMp: number;
+  zone: string;
+  region?: string;
+  x: number;
+  y: number;
 }
 
 export interface DeathSummary {
@@ -340,24 +356,152 @@ export interface AuctionRefund {
   createdAtMs: number;
 }
 
+export type PlayerRole = 'admin' | 'vip' | 'player';
+
 export interface RoomPlayerEntry {
   peerId: string;
   uid: string;
   username: string;
   zone: string;
+  region: string;
+  tx: number;
+  ty: number;
+  role: PlayerRole;
   updatedAt: number;
 }
 
 export interface PeerStatePayload {
+  uid?: string;
   x: number;
   y: number;
   vx: number;
   vy: number;
   hp: number;
   maxHp: number;
+  mp?: number;
+  maxMp?: number;
   class: ClassId;
   username: string;
   zone: string;
+  region?: string;
   timestamp: number;
+  isAdmin?: boolean;
+}
+
+export interface FriendEntry {
+  uid: string;
+  username: string;
+  role: PlayerRole;
+  addedAtMs: number;
+}
+
+export interface BlockedPlayerEntry {
+  uid: string;
+  username: string;
+  blockedAtMs: number;
+}
+
+export type GroupType = 'party' | 'raid';
+
+export interface GroupMember {
+  uid: string;
+  username: string;
+  role: PlayerRole;
+  classId: ClassId;
+}
+
+export interface PlayerGroup {
+  id: string;
+  type: GroupType;
+  leaderUid: string;
+  leaderName: string;
+  memberUids: string[];
+  members: GroupMember[];
+  createdAtMs: number;
+}
+
+export interface GroupInvite {
+  id: string;
+  groupId: string;
+  groupType: GroupType;
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  toUid: string;
+  toUsername: string;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAtMs: number;
+}
+
+export type ChatTab = 'world' | 'game' | 'party' | 'raid' | 'trade';
+export type ChatChannel = ChatTab | 'announcement';
+
+export interface FriendRequest {
+  id: string;
+  participants: string[];
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  toUid: string;
+  toUsername: string;
+  toRole: PlayerRole;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAtMs: number;
+}
+
+export interface SocialSettings {
+  uid: string;
+  allowTrades: boolean;
+  allowWhispers: boolean;
+}
+
+export interface ChatMessageEntry {
+  id: string;
+  channel: ChatChannel;
+  senderUid: string;
+  senderName: string;
+  senderRole: PlayerRole;
+  text: string;
+  color?: string;
+  whisperPeerUid?: string;
+  whisperPeerName?: string;
+  isWhisper?: boolean;
+  createdAtMs: number;
+}
+
+export interface WhisperEntry {
+  id: string;
+  participants: string[];
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  toUid: string;
+  toUsername: string;
+  text: string;
+  createdAtMs: number;
+}
+
+export type TradeStatus = 'pending' | 'active' | 'completed' | 'cancelled' | 'declined';
+
+export interface TradeSession {
+  id: string;
+  participantUids: string[];
+  fromUid: string;
+  fromUsername: string;
+  fromRole: PlayerRole;
+  toUid: string;
+  toUsername: string;
+  toRole: PlayerRole;
+  status: TradeStatus;
+  fromOfferSlots: number[];
+  fromOfferItemIds: string[];
+  toOfferSlots: number[];
+  toOfferItemIds: string[];
+  fromAccepted: boolean;
+  toAccepted: boolean;
+  fromApplied: boolean;
+  toApplied: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 

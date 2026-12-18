@@ -1,29 +1,73 @@
-import { useEffect, useRef, useState } from 'react';
+import { ArrowLeftRight, Crown, Megaphone, Shield, Sparkles, Swords, UserMinus, UserPlus, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AdminToolPanel } from './components/AdminToolPanel';
 import { AuctionHouseModal } from './components/AuctionHouseModal';
 import { AuthScreen } from './components/AuthScreen';
+import { ChatBox } from './components/ChatBox';
 import { DeathModal } from './components/DeathModal';
+import { FriendsModal } from './components/FriendsModal';
 import { GameHUD } from './components/GameHUD';
+import { GroupUnitFrames } from './components/GroupUnitFrames';
 import { HousingModal, HousingStationTab } from './components/HousingModal';
 import { QuickSellModal } from './components/QuickSellModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleOverlay } from './components/TitleOverlay';
+import { TradeModal } from './components/TradeModal';
 import { VaultModal } from './components/VaultModal';
+import { WorldPlayersModal } from './components/WorldPlayersModal';
 import {
   User,
   UserAccountProfile,
   adjustAccountGold,
   auth,
+  blockPlayer,
+  cancelTradeSession,
   claimPendingRefunds,
   createCloudCharacter,
+  createTradeRequest,
   deleteCloudCharacter,
   ensureUserProfile,
   fetchUserCharacters,
+  fetchWorldOnlinePlayers,
   formatAccountLabel,
+  getSocialSettings,
+  getUserRole,
+  isAdminAccount,
+  kickGroupMember,
+  leaveOrDisbandGroup,
+  lookupPlayerByName,
+  markTradeApplied,
   onAuthStateChanged,
+  registerPlayerDirectory,
+  removeFriend,
+  respondToFriendRequest,
+  respondToGroupInvite,
+  respondToTradeRequest,
   saveAccountHousingChest,
   saveAccountVault,
+  saveSocialSettings,
+  sendChatMessage,
+  sendFriendRequest,
+  sendGroupInvite,
+  sendWhisperMessage,
+  setTradeAccepted,
   signOut,
+  sortWorldPlayers,
+  subscribeBlocked,
+  subscribeFriends,
+  subscribeGlobalChat,
+  subscribeGroupChat,
+  subscribeIncomingFriendRequests,
+  subscribeMyGroups,
+  subscribeMyInvites,
+  subscribeMySocialSettings,
+  subscribeMyTrades,
+  subscribeWhispers,
+  subscribeWorldOnlinePlayers,
+  syncMemberClassInGroup,
+  unblockPlayer,
   updateCloudCharacter,
+  updateTradeOffer,
   updateUserProfileStats,
 } from './firebase';
 import { retroAudio } from './game/audio';
@@ -31,7 +75,27 @@ import { GameEngine } from './game/engine';
 import { getItem } from './game/items';
 import { PeerMultiplayerClient } from './game/multiplayer';
 import { MAX_CHARACTER_SLOTS } from './game/roster';
-import { ClassId, DeathSummary, HudSnapshot, ItemDefinition, SavedCharacter } from './game/types';
+import {
+  BlockedPlayerEntry,
+  ChatMessageEntry,
+  ChatTab,
+  ClassId,
+  DeathSummary,
+  FriendEntry,
+  FriendRequest,
+  GroupInvite,
+  GroupMember,
+  HudSnapshot,
+  ItemDefinition,
+  MapId,
+  PlayerGroup,
+  PlayerRole,
+  RoomPlayerEntry,
+  SavedCharacter,
+  SocialSettings,
+  TradeSession,
+  WhisperEntry,
+} from './game/types';
 import { NpcActionId } from './game/world';
 
 const INITIAL_HUD: HudSnapshot = {
@@ -39,6 +103,7 @@ const INITIAL_HUD: HudSnapshot = {
   zone: 'TUTORIAL',
   mapId: 'TUTORIAL',
   roomLabel: 'TUTORIAL',
+  regionLabel: 'Tutorial',
   activeCharacterId: null,
   username: 'PixelHero',
   gold: 0,
@@ -76,6 +141,7 @@ const INITIAL_HUD: HudSnapshot = {
   tutorialCleared: false,
   tutorialHint: '',
   cloaked: false,
+  remoteVitals: [],
 };
 
 export default function App() {
@@ -99,6 +165,160 @@ export default function App() {
   const [deathSummary, setDeathSummary] = useState<DeathSummary | null>(null);
   const [minimapZoom, setMinimapZoom] = useState<number>(1.6);
   const minimapZoomRef = useRef<number>(1.6);
+  const [adminPanelOpen, setAdminPanelOpen] = useState(false);
+  const [adminGodMode, setAdminGodMode] = useState(false);
+  const isAdmin = isAdminAccount(user);
+
+  // Social, World Roster, Party/Raid & Chat state
+  const [friendsOpen, setFriendsOpen] = useState(false);
+  const friendsOpenRef = useRef(false);
+  const [worldOpen, setWorldOpen] = useState(false);
+  const worldOpenRef = useRef(false);
+  const [friends, setFriends] = useState<FriendEntry[]>([]);
+  const friendsRef = useRef<FriendEntry[]>([]);
+  const [pendingFriendRequests, setPendingFriendRequests] = useState<FriendRequest[]>([]);
+  const [blocked, setBlocked] = useState<BlockedPlayerEntry[]>([]);
+  const [worldPlayers, setWorldPlayers] = useState<RoomPlayerEntry[]>([]);
+  const [myGroups, setMyGroups] = useState<PlayerGroup[]>([]);
+  const myGroupsRef = useRef<PlayerGroup[]>([]);
+  const hudRef = useRef<HudSnapshot>(INITIAL_HUD);
+  const [pendingInvites, setPendingInvites] = useState<GroupInvite[]>([]);
+  const [socialSettings, setSocialSettings] = useState<SocialSettings>(() => {
+    try {
+      const raw = localStorage.getItem('rop_social_settings');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<SocialSettings>;
+        return {
+          uid: parsed.uid ?? '',
+          allowTrades: parsed.allowTrades !== false,
+          allowWhispers: parsed.allowWhispers !== false,
+        };
+      }
+    } catch {}
+    return { uid: '', allowTrades: true, allowWhispers: true };
+  });
+
+  const [activeChatTab, setActiveChatTab] = useState<ChatTab | null>('world');
+  const activeChatTabRef = useRef<ChatTab | null>('world');
+  const [globalMessages, setGlobalMessages] = useState<ChatMessageEntry[]>([]);
+  const [partyMessages, setPartyMessages] = useState<ChatMessageEntry[]>([]);
+  const [raidMessages, setRaidMessages] = useState<ChatMessageEntry[]>([]);
+  const [whispers, setWhispers] = useState<WhisperEntry[]>([]);
+  const [whisperTarget, setWhisperTarget] = useState<{ uid: string; username: string } | null>(null);
+  const lastWhisperPeerRef = useRef<{ uid: string; username: string } | null>(null);
+  const [announcementBanner, setAnnouncementBanner] = useState<ChatMessageEntry | null>(null);
+  const [gameLogs, setGameLogs] = useState<ChatMessageEntry[]>([]);
+  const [myTrades, setMyTrades] = useState<TradeSession[]>([]);
+  const [playerContextMenu, setPlayerContextMenu] = useState<{
+    uid: string;
+    username: string;
+    role: PlayerRole;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [unreadTabs, setUnreadTabs] = useState<Record<ChatTab, boolean>>({
+    world: false,
+    game: false,
+    party: false,
+    raid: false,
+    trade: false,
+  });
+  const seenMsgIdsRef = useRef<Set<string>>(new Set());
+  const appliedTradeIdsRef = useRef<Set<string>>(new Set());
+  const globalChatBootstrappedRef = useRef(false);
+  const partyChatBootstrappedRef = useRef(false);
+  const raidChatBootstrappedRef = useRef(false);
+  const whispersBootstrappedRef = useRef(false);
+
+  const partyGroup = useMemo(() => myGroups.find((g) => g.type === 'party') ?? null, [myGroups]);
+  const raidGroup = useMemo(() => myGroups.find((g) => g.type === 'raid') ?? null, [myGroups]);
+  const blockedUidSet = useMemo(() => new Set(blocked.map((b) => b.uid)), [blocked]);
+
+  const activeTrade = useMemo(() => {
+    if (!user) return null;
+    return (
+      myTrades.find(
+        (t) => t.status === 'active' || (t.status === 'pending' && t.fromUid === user.uid)
+      ) ?? null
+    );
+  }, [myTrades, user]);
+  const activeTradeRef = useRef<TradeSession | null>(null);
+
+  const pendingIncomingTrade = useMemo(() => {
+    if (!user || activeTrade) return null;
+    return myTrades.find((t) => t.status === 'pending' && t.toUid === user.uid) ?? null;
+  }, [myTrades, user, activeTrade]);
+
+  const whisperChatEntries = useMemo<ChatMessageEntry[]>(() => {
+    if (!user) return [];
+    return whispers
+      .filter((w) => {
+        const peerUid = w.fromUid === user.uid ? w.toUid : w.fromUid;
+        return !blockedUidSet.has(peerUid);
+      })
+      .map((w) => {
+        const isMine = w.fromUid === user.uid;
+        return {
+          id: `wh_${w.id}`,
+          channel: 'world',
+          senderUid: w.fromUid,
+          senderName: isMine ? `[To ${w.toUsername}]` : `[From ${w.fromUsername}]`,
+          senderRole: w.fromRole,
+          text: w.text,
+          isWhisper: true,
+          whisperPeerUid: isMine ? w.toUid : w.fromUid,
+          whisperPeerName: isMine ? w.toUsername : w.fromUsername,
+          createdAtMs: w.createdAtMs,
+        };
+      });
+  }, [whispers, user, blockedUidSet]);
+
+  const announcementMessages = useMemo(
+    () => globalMessages.filter((m) => m.channel === 'announcement'),
+    [globalMessages]
+  );
+
+  const mergeMessages = (
+    list: ChatMessageEntry[],
+    includeWhispers: boolean
+  ): ChatMessageEntry[] => {
+    const combined = [
+      ...list,
+      ...announcementMessages,
+      ...(includeWhispers ? whisperChatEntries : []),
+    ];
+    if (combined.length === list.length) return list;
+    return combined.sort((a, b) => a.createdAtMs - b.createdAtMs);
+  };
+
+  const worldMessages = useMemo(
+    () =>
+      mergeMessages(
+        globalMessages.filter((m) => m.channel === 'world' && !blockedUidSet.has(m.senderUid)),
+        true
+      ),
+    [globalMessages, blockedUidSet, whisperChatEntries, announcementMessages]
+  );
+  const visibleGameLogs = useMemo(
+    () => mergeMessages(gameLogs, false),
+    [gameLogs, announcementMessages]
+  );
+  const tradeMessages = useMemo(
+    () =>
+      mergeMessages(
+        globalMessages.filter((m) => m.channel === 'trade' && !blockedUidSet.has(m.senderUid)),
+        true
+      ),
+    [globalMessages, blockedUidSet, whisperChatEntries, announcementMessages]
+  );
+  const visiblePartyMessages = useMemo(
+    () => mergeMessages(partyMessages.filter((m) => !blockedUidSet.has(m.senderUid)), true),
+    [partyMessages, blockedUidSet, whisperChatEntries, announcementMessages]
+  );
+  const visibleRaidMessages = useMemo(
+    () => mergeMessages(raidMessages.filter((m) => !blockedUidSet.has(m.senderUid)), true),
+    [raidMessages, blockedUidSet, whisperChatEntries, announcementMessages]
+  );
 
   useEffect(() => {
     minimapZoomRef.current = minimapZoom;
@@ -110,6 +330,63 @@ export default function App() {
       engineRef.current?.clearInputs();
     }
   }, [activeNpcModal]);
+
+  useEffect(() => {
+    friendsOpenRef.current = friendsOpen;
+  }, [friendsOpen]);
+
+  useEffect(() => {
+    worldOpenRef.current = worldOpen;
+  }, [worldOpen]);
+
+  useEffect(() => {
+    activeTradeRef.current = activeTrade;
+    if (activeTrade) {
+      engineRef.current?.clearInputs();
+    }
+  }, [activeTrade]);
+
+  useEffect(() => {
+    if (!playerContextMenu) return;
+    const onDismiss = () => setPlayerContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlayerContextMenu(null);
+    };
+    window.addEventListener('mousedown', onDismiss);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDismiss);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [playerContextMenu]);
+
+  useEffect(() => {
+    activeChatTabRef.current = activeChatTab;
+  }, [activeChatTab]);
+
+  useEffect(() => {
+    friendsRef.current = friends;
+  }, [friends]);
+
+  useEffect(() => {
+    myGroupsRef.current = myGroups;
+  }, [myGroups]);
+
+  useEffect(() => {
+    hudRef.current = hud;
+  }, [hud]);
+
+  useEffect(() => {
+    if (!announcementBanner) return;
+    const t = window.setTimeout(() => setAnnouncementBanner(null), 14000);
+    return () => window.clearTimeout(t);
+  }, [announcementBanner]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rop_social_settings', JSON.stringify(socialSettings));
+    } catch {}
+  }, [socialSettings]);
 
   // Settings & Optimisations with localStorage persistence
   const [fpsLimit, setFpsLimit] = useState<number>(() => {
@@ -167,12 +444,10 @@ export default function App() {
   });
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const isSettingsOpenRef = useRef(false);
+  const isRebindingKeyRef = useRef(false);
 
   useEffect(() => {
     isSettingsOpenRef.current = isSettingsOpen;
-    if (isSettingsOpen) {
-      engineRef.current?.clearInputs();
-    }
   }, [isSettingsOpen]);
 
   const fpsLimitRef = useRef(fpsLimit);
@@ -241,10 +516,45 @@ export default function App() {
       if (!nextUser) {
         setAccountProfile(null);
         setActiveNpcModal(null);
+        setFriendsOpen(false);
+        setWorldOpen(false);
+        setAdminPanelOpen(false);
+        setAdminGodMode(false);
+        setFriends([]);
+        setPendingFriendRequests([]);
+        setBlocked([]);
+        setWorldPlayers([]);
+        setMyGroups([]);
+        setPendingInvites([]);
+        setGlobalMessages([]);
+        setPartyMessages([]);
+        setRaidMessages([]);
+        setWhispers([]);
+        setWhisperTarget(null);
+        lastWhisperPeerRef.current = null;
+        setAnnouncementBanner(null);
+        setGameLogs([]);
+        setMyTrades([]);
+        seenMsgIdsRef.current.clear();
+        appliedTradeIdsRef.current.clear();
+        globalChatBootstrappedRef.current = false;
+        partyChatBootstrappedRef.current = false;
+        raidChatBootstrappedRef.current = false;
+        whispersBootstrappedRef.current = false;
         setRoster([]);
         setLoadingRoster(false);
+        engineRef.current?.setIsAdmin(false);
+        engineRef.current?.setAccountUid(null);
         engineRef.current?.resetToTitle();
         return;
+      }
+
+      const adminUser = isAdminAccount(nextUser);
+      engineRef.current?.setIsAdmin(adminUser);
+      engineRef.current?.setAccountUid(nextUser.uid);
+      if (!adminUser) {
+        setAdminPanelOpen(false);
+        setAdminGodMode(false);
       }
 
       setLoadingRoster(true);
@@ -257,6 +567,15 @@ export default function App() {
         setAccountProfile(profile);
         setRoster(chars);
         engineRef.current?.setAccountContext(profile.bestFame, profile.lastUsername, profile.gold);
+
+        void registerPlayerDirectory(nextUser, profile.lastUsername).catch(() => {});
+        void fetchWorldOnlinePlayers()
+          .then((list) => {
+            if (currentUserRef.current?.uid === nextUser.uid) {
+              setWorldPlayers(sortWorldPlayers(list));
+            }
+          })
+          .catch(() => {});
 
         // Claim any outbid auction refunds accrued while away
         void claimPendingRefunds(nextUser.uid)
@@ -279,6 +598,213 @@ export default function App() {
 
     return () => unsub();
   }, []);
+
+  // Real-time Friends, Blocked, World Roster, Groups, Invites, Whispers, Trades & World/Trade chat listeners
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid) return;
+
+    globalChatBootstrappedRef.current = false;
+    whispersBootstrappedRef.current = false;
+    const unsubWorldPlayers = subscribeWorldOnlinePlayers(setWorldPlayers);
+    const unsubFriends = subscribeFriends(uid, setFriends);
+    const unsubFriendRequests = subscribeIncomingFriendRequests(uid, setPendingFriendRequests);
+    const unsubSocialSettings = subscribeMySocialSettings(uid, setSocialSettings);
+    const unsubBlocked = subscribeBlocked(uid, setBlocked);
+    const unsubGroups = subscribeMyGroups(uid, setMyGroups);
+    const unsubInvites = subscribeMyInvites(uid, setPendingInvites);
+    const unsubTrades = subscribeMyTrades(uid, setMyTrades);
+    const unsubWhispers = subscribeWhispers(uid, (list) => {
+      setWhispers(list);
+      if (!whispersBootstrappedRef.current) {
+        for (const w of list) seenMsgIdsRef.current.add(`w_${w.id}`);
+        const latestIncoming = [...list].reverse().find((w) => w.fromUid !== uid);
+        if (latestIncoming) {
+          lastWhisperPeerRef.current = {
+            uid: latestIncoming.fromUid,
+            username: latestIncoming.fromUsername,
+          };
+        }
+        whispersBootstrappedRef.current = true;
+        return;
+      }
+      let hasNewWhisper = false;
+      for (const w of list) {
+        if (!seenMsgIdsRef.current.has(`w_${w.id}`)) {
+          seenMsgIdsRef.current.add(`w_${w.id}`);
+          if (w.fromUid !== uid) {
+            lastWhisperPeerRef.current = { uid: w.fromUid, username: w.fromUsername };
+            if (activeChatTabRef.current === null || activeChatTabRef.current === 'game') {
+              hasNewWhisper = true;
+            }
+          }
+        }
+      }
+      if (hasNewWhisper) {
+        setUnreadTabs((prev) => (prev.world ? prev : { ...prev, world: true }));
+      }
+    });
+    const unsubGlobalChat = subscribeGlobalChat((msgs) => {
+      setGlobalMessages(msgs);
+      if (!globalChatBootstrappedRef.current) {
+        for (const m of msgs) seenMsgIdsRef.current.add(m.id);
+        globalChatBootstrappedRef.current = true;
+        return;
+      }
+      let markWorld = false;
+      let markTrade = false;
+      for (const m of msgs) {
+        if (!seenMsgIdsRef.current.has(m.id)) {
+          seenMsgIdsRef.current.add(m.id);
+          if (m.channel === 'announcement') {
+            setAnnouncementBanner(m);
+            if (activeChatTabRef.current === null) {
+              markWorld = true;
+            }
+          } else if (m.senderUid !== uid) {
+            if (m.channel === 'world' && activeChatTabRef.current !== 'world') markWorld = true;
+            if (m.channel === 'trade' && activeChatTabRef.current !== 'trade') markTrade = true;
+          }
+        }
+      }
+      if (markWorld || markTrade) {
+        setUnreadTabs((prev) => ({
+          ...prev,
+          world: prev.world || markWorld,
+          trade: prev.trade || markTrade,
+        }));
+      }
+    });
+
+    return () => {
+      unsubWorldPlayers();
+      unsubFriends();
+      unsubFriendRequests();
+      unsubSocialSettings();
+      unsubBlocked();
+      unsubGroups();
+      unsubInvites();
+      unsubTrades();
+      unsubWhispers();
+      unsubGlobalChat();
+    };
+  }, [user?.uid]);
+
+  // Execute completed two-party item trades atomically on the live GameEngine inventory
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || myTrades.length === 0) return;
+
+    for (const trade of myTrades) {
+      if (trade.status !== 'completed') continue;
+      const side: 'from' | 'to' = trade.fromUid === uid ? 'from' : 'to';
+      const alreadyApplied = side === 'from' ? trade.fromApplied : trade.toApplied;
+      if (alreadyApplied || appliedTradeIdsRef.current.has(trade.id)) continue;
+
+      const removeIndices = side === 'from' ? trade.fromOfferSlots : trade.toOfferSlots;
+      const receiveIds = side === 'from' ? trade.toOfferItemIds : trade.fromOfferItemIds;
+      const partnerName = side === 'from' ? trade.toUsername : trade.fromUsername;
+      const receiveItems = receiveIds
+        .map((id) => getItem(id))
+        .filter((item): item is ItemDefinition => item !== null);
+
+      const ok = engineRef.current?.executeTradeSwap(removeIndices, receiveItems) ?? false;
+      if (!ok) {
+        engineRef.current?.notifyAction('Trade inventory full!', '#f87171');
+        continue;
+      }
+
+      appliedTradeIdsRef.current.add(trade.id);
+      retroAudio.playPotion();
+      engineRef.current?.notifyAction(`Traded with ${partnerName}!`, '#34d399');
+      const logEntry: ChatMessageEntry = {
+        id: `trade_done_${trade.id}`,
+        channel: 'game',
+        senderUid: 'system',
+        senderName: 'Game',
+        senderRole: 'player',
+        text: `Trade completed with ${partnerName} (gave ${removeIndices.length}, received ${receiveItems.length}).`,
+        color: '#34d399',
+        createdAtMs: Date.now(),
+      };
+      setGameLogs((prev) => [...prev.slice(-79), logEntry]);
+      void markTradeApplied(trade.id, side).catch(() => {});
+    }
+  }, [myTrades, user?.uid]);
+
+  // Party chat listener
+  useEffect(() => {
+    const uid = user?.uid;
+    const partyId = partyGroup?.id;
+    partyChatBootstrappedRef.current = false;
+    if (!uid || !partyId) {
+      setPartyMessages([]);
+      return;
+    }
+    return subscribeGroupChat(partyId, 'party', (msgs) => {
+      setPartyMessages(msgs);
+      if (!partyChatBootstrappedRef.current) {
+        for (const m of msgs) seenMsgIdsRef.current.add(m.id);
+        partyChatBootstrappedRef.current = true;
+        return;
+      }
+      let hasNew = false;
+      for (const m of msgs) {
+        if (!seenMsgIdsRef.current.has(m.id)) {
+          seenMsgIdsRef.current.add(m.id);
+          if (m.senderUid !== uid && activeChatTabRef.current !== 'party') {
+            hasNew = true;
+          }
+        }
+      }
+      if (hasNew) {
+        setUnreadTabs((prev) => (prev.party ? prev : { ...prev, party: true }));
+      }
+    });
+  }, [user?.uid, partyGroup?.id]);
+
+  // Raid chat listener
+  useEffect(() => {
+    const uid = user?.uid;
+    const raidId = raidGroup?.id;
+    raidChatBootstrappedRef.current = false;
+    if (!uid || !raidId) {
+      setRaidMessages([]);
+      return;
+    }
+    return subscribeGroupChat(raidId, 'raid', (msgs) => {
+      setRaidMessages(msgs);
+      if (!raidChatBootstrappedRef.current) {
+        for (const m of msgs) seenMsgIdsRef.current.add(m.id);
+        raidChatBootstrappedRef.current = true;
+        return;
+      }
+      let hasNew = false;
+      for (const m of msgs) {
+        if (!seenMsgIdsRef.current.has(m.id)) {
+          seenMsgIdsRef.current.add(m.id);
+          if (m.senderUid !== uid && activeChatTabRef.current !== 'raid') {
+            hasNew = true;
+          }
+        }
+      }
+      if (hasNew) {
+        setUnreadTabs((prev) => (prev.raid ? prev : { ...prev, raid: true }));
+      }
+    });
+  }, [user?.uid, raidGroup?.id]);
+
+  // Keep leader class/name metadata synced on active party & raid groups
+  useEffect(() => {
+    if (!user || hud.phase !== 'PLAYING') return;
+    const role = getUserRole(user);
+    if (partyGroup) {
+      void syncMemberClassInGroup(partyGroup, user.uid, hud.username, role, hud.classId);
+    }
+    if (raidGroup) {
+      void syncMemberClassInGroup(raidGroup, user.uid, hud.username, role, hud.classId);
+    }
+  }, [user, hud.phase, hud.classId, hud.username, partyGroup, raidGroup]);
 
   useEffect(() => {
     const engine = new GameEngine(
@@ -329,19 +855,52 @@ export default function App() {
           }
         },
         onUsernameChanged: (lastUsername) => {
-          const uid = currentUserRef.current?.uid;
-          if (uid) {
-            void updateUserProfileStats(uid, { lastUsername }).catch((err) => {
+          const activeUser = currentUserRef.current;
+          if (activeUser) {
+            void updateUserProfileStats(activeUser.uid, { lastUsername }).catch((err) => {
               console.error('Username update failed:', err);
             });
+            void registerPlayerDirectory(activeUser, lastUsername).catch(() => {});
           }
         },
         onNpcInteract: (actionId) => {
           setActiveNpcModal(actionId);
         },
+        onGameEvent: (ev) => {
+          const entry: ChatMessageEntry = {
+            id: `game_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            channel: 'game',
+            senderUid: 'system',
+            senderName: 'Game',
+            senderRole: 'player',
+            text: ev.text,
+            color: ev.color,
+            createdAtMs: Date.now(),
+          };
+          setGameLogs((prev) => [...prev.slice(-79), entry]);
+          if (activeChatTabRef.current !== 'game') {
+            setUnreadTabs((prev) => (prev.game ? prev : { ...prev, game: true }));
+          }
+          if (ev.rareDrop) {
+            const activeUser = currentUserRef.current;
+            const activeGrp = myGroupsRef.current[0];
+            if (activeUser && activeGrp) {
+              void sendChatMessage({
+                channel: activeGrp.type,
+                groupId: activeGrp.id,
+                senderUid: activeUser.uid,
+                senderName: hudRef.current.username || 'Player',
+                senderRole: getUserRole(activeUser),
+                text: `[Rare Drop] ${ev.text}`,
+              }).catch(() => {});
+            }
+          }
+        },
       }
     );
     engineRef.current = engine;
+    engine.setIsAdmin(isAdminAccount(currentUserRef.current));
+    engine.setAccountUid(currentUserRef.current?.uid ?? null);
     engine.setKeybinds({
       autoFire: autoFireKeyRef.current,
       ability: abilityKeyRef.current,
@@ -374,15 +933,32 @@ export default function App() {
     const isTypingTarget = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
       return Boolean(
-        el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
+        el &&
+          (el.tagName === 'INPUT' ||
+            el.tagName === 'TEXTAREA' ||
+            el.tagName === 'SELECT' ||
+            el.isContentEditable)
       );
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (!currentUserRef.current) return;
+      if (e.key === 'F9' && isAdminAccount(currentUserRef.current)) {
+        e.preventDefault();
+        setAdminPanelOpen((open) => !open);
+        return;
+      }
       if (e.key === 'Escape') {
         if (activeNpcModalRef.current) {
           setActiveNpcModal(null);
+          return;
+        }
+        if (friendsOpenRef.current) {
+          setFriendsOpen(false);
+          return;
+        }
+        if (worldOpenRef.current) {
+          setWorldOpen(false);
           return;
         }
         if (isSettingsOpenRef.current) {
@@ -390,7 +966,13 @@ export default function App() {
           return;
         }
       }
-      if (activeNpcModalRef.current || isSettingsOpenRef.current) return;
+      if (
+        activeNpcModalRef.current ||
+        activeTradeRef.current ||
+        isRebindingKeyRef.current
+      ) {
+        return;
+      }
       if (isTypingTarget(e.target)) return;
       if (
         e.code === 'Space' ||
@@ -406,7 +988,13 @@ export default function App() {
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (!currentUserRef.current) return;
-      if (activeNpcModalRef.current || isSettingsOpenRef.current) return;
+      if (
+        activeNpcModalRef.current ||
+        activeTradeRef.current ||
+        isRebindingKeyRef.current
+      ) {
+        return;
+      }
       if (isTypingTarget(e.target)) return;
       engine.handleKeyUp(e.key === ' ' ? 'Space' : e.key);
     };
@@ -461,6 +1049,7 @@ export default function App() {
       onRemoteState: (peerId, payload) => engine.upsertRemotePlayer(peerId, payload),
       onRemoteLeave: (peerId) => engine.removeRemotePlayer(peerId),
       onClearAllRemotes: () => engine.clearRemotePlayers(),
+      onWorldPlayersUpdated: (players) => setWorldPlayers(sortWorldPlayers(players)),
     });
     multiplayerRef.current = mpClient;
 
@@ -488,11 +1077,24 @@ export default function App() {
     if (!client) return;
 
     if (authReady && user && hud.phase === 'PLAYING') {
-      void client.enterZone(hud.mapId, user.uid, hud.username);
+      void client.enterZone(
+        hud.mapId,
+        user.uid,
+        hud.username,
+        getUserRole(user),
+        hud.regionLabel
+      );
     } else {
       void client.leave();
     }
-  }, [authReady, user?.uid, hud.phase, hud.mapId]);
+  }, [authReady, user, hud.phase, hud.mapId, hud.username]);
+
+  // Sync active biome/region (e.g. Beach -> Godrealm) without resetting PeerJS connections
+  useEffect(() => {
+    const client = multiplayerRef.current;
+    if (!client || !authReady || !user || hud.phase !== 'PLAYING') return;
+    client.updatePresenceMeta(hud.regionLabel, hud.username, getUserRole(user));
+  }, [authReady, user, hud.phase, hud.regionLabel, hud.username]);
 
   const handlePlayCharacter = (character: SavedCharacter) => {
     setDeathSummary(null);
@@ -531,8 +1133,175 @@ export default function App() {
 
   const handleSignOut = async () => {
     setDeathSummary(null);
+    setAdminPanelOpen(false);
+    setAdminGodMode(false);
+    engineRef.current?.setIsAdmin(false);
     engineRef.current?.resetToTitle();
     await signOut(auth);
+  };
+
+  const handleUpdateSocialSettings = (next: SocialSettings) => {
+    setSocialSettings(next);
+    if (user) {
+      void saveSocialSettings(user.uid, next).catch(() => {});
+    }
+  };
+
+  const resolveWhisperPeerByName = async (name: string): Promise<{ uid: string; username: string } | null> => {
+    const clean = name.trim().toLowerCase();
+    if (!clean) return null;
+    const friendHit = friendsRef.current.find((f) => f.username.toLowerCase() === clean);
+    if (friendHit) return { uid: friendHit.uid, username: friendHit.username };
+    const onlineHit = worldPlayers.find((p) => p.username.toLowerCase() === clean);
+    if (onlineHit) return { uid: onlineHit.uid, username: onlineHit.username };
+    const lookedUp = await lookupPlayerByName(name, worldPlayers);
+    return lookedUp ? { uid: lookedUp.uid, username: lookedUp.username } : null;
+  };
+
+  const verifyCanWhisperTarget = async (target: { uid: string; username: string }) => {
+    if (!user) throw new Error('You must be signed in.');
+    if (target.uid === user.uid) {
+      throw new Error('You cannot whisper yourself.');
+    }
+    if (blockedUidSet.has(target.uid)) {
+      throw new Error(`Unblock ${target.username} before whispering them.`);
+    }
+    if (!friendsRef.current.some((f) => f.uid === target.uid)) {
+      throw new Error(`${target.username} must accept your friend request before you can whisper them.`);
+    }
+    const targetSocial = await getSocialSettings(target.uid);
+    if (!targetSocial.allowWhispers) {
+      throw new Error(`${target.username} has whispers turned off.`);
+    }
+  };
+
+  const sendVerifiedWhisper = async (toUid: string, toUsername: string, text: string) => {
+    if (!user) return;
+    await verifyCanWhisperTarget({ uid: toUid, username: toUsername });
+    await sendWhisperMessage({
+      fromUid: user.uid,
+      fromUsername: hud.username,
+      fromRole: getUserRole(user),
+      toUid,
+      toUsername,
+      text,
+    });
+    lastWhisperPeerRef.current = { uid: toUid, username: toUsername };
+  };
+
+  const openWhisperComposer = async (
+    target: { uid: string; username: string },
+    enforceFriendCheck = true
+  ) => {
+    if (enforceFriendCheck) {
+      await verifyCanWhisperTarget(target);
+    }
+    lastWhisperPeerRef.current = target;
+    setWhisperTarget(target);
+    setActiveChatTab((prev) => (prev === null || prev === 'game' ? 'world' : prev));
+  };
+
+  const handleSlashCommand = async (rawText: string): Promise<boolean> => {
+    if (!user) {
+      throw new Error('You must be signed in to use commands.');
+    }
+    const trimmed = rawText.trim();
+    if (!trimmed.startsWith('/')) return false;
+
+    const cmdMatch = trimmed.match(/^\/([a-zA-Z]+)(?:\s+([\s\S]*))?$/);
+    if (!cmdMatch) {
+      throw new Error('Invalid command. Try /w <name> <msg> or /r <name> <msg>.');
+    }
+    const cmd = cmdMatch[1].toLowerCase();
+    const rest = (cmdMatch[2] ?? '').trim();
+
+    if (cmd === 'announce') {
+      if (!isAdminAccount(user)) {
+        throw new Error('Only Admin Krozeey can use /announce.');
+      }
+      if (!rest) {
+        throw new Error('Usage: /announce <message>');
+      }
+      await sendChatMessage({
+        channel: 'announcement',
+        senderUid: user.uid,
+        senderName: hud.username,
+        senderRole: getUserRole(user),
+        text: rest,
+      });
+      return true;
+    }
+
+    if (cmd === 'w' || cmd === 'whisper' || cmd === 'tell' || cmd === 't' || cmd === 'msg') {
+      const argMatch = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+      if (!argMatch) {
+        throw new Error('Usage: /w <playerName> [message]');
+      }
+      const targetName = argMatch[1].trim();
+      const messageBody = (argMatch[2] ?? '').trim();
+      const resolved = await resolveWhisperPeerByName(targetName);
+      if (!resolved) {
+        throw new Error(`Player "${targetName}" was not found.`);
+      }
+      if (!messageBody) {
+        await openWhisperComposer(resolved, true);
+        return true;
+      }
+      await sendVerifiedWhisper(resolved.uid, resolved.username, messageBody);
+      return true;
+    }
+
+    if (cmd === 'r' || cmd === 'reply') {
+      const currentPeer = whisperTarget ?? lastWhisperPeerRef.current;
+      if (!rest) {
+        if (!currentPeer) {
+          throw new Error('Usage: /r <playerName> [message]');
+        }
+        await openWhisperComposer(currentPeer, true);
+        return true;
+      }
+      const argMatch = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+      const firstToken = argMatch ? argMatch[1].trim() : rest;
+      const remainder = argMatch?.[2]?.trim() ?? '';
+
+      const lowerFirst = firstToken.toLowerCase();
+      const knownMatch =
+        friendsRef.current.find((f) => f.username.toLowerCase() === lowerFirst) ||
+        worldPlayers.find((p) => p.username.toLowerCase() === lowerFirst) ||
+        (currentPeer && currentPeer.username.toLowerCase() === lowerFirst
+          ? { uid: currentPeer.uid, username: currentPeer.username }
+          : null);
+
+      if (knownMatch) {
+        const target = { uid: knownMatch.uid, username: knownMatch.username };
+        if (!remainder) {
+          await openWhisperComposer(target, true);
+          return true;
+        }
+        await sendVerifiedWhisper(target.uid, target.username, remainder);
+        return true;
+      }
+
+      if (currentPeer) {
+        await sendVerifiedWhisper(currentPeer.uid, currentPeer.username, rest);
+        return true;
+      }
+
+      const lookedUp = await lookupPlayerByName(firstToken, worldPlayers);
+      if (lookedUp) {
+        const target = { uid: lookedUp.uid, username: lookedUp.username };
+        if (!remainder) {
+          await openWhisperComposer(target, true);
+          return true;
+        }
+        await sendVerifiedWhisper(target.uid, target.username, remainder);
+        return true;
+      }
+
+      throw new Error('No recent whisper to reply to. Use /r <name> <message> or /w <name> <message>.');
+    }
+
+    throw new Error(`Unknown command "/${cmd}". Try /w <name> <msg> or /r <name> <msg>.`);
   };
 
   return (
@@ -548,6 +1317,9 @@ export default function App() {
             engineRef.current?.handleMouseMove(e.clientX - rect.left, e.clientY - rect.top);
           }}
           onMouseDown={(e) => {
+            if (e.button === 0 && playerContextMenu) {
+              setPlayerContextMenu(null);
+            }
             const rect = e.currentTarget.getBoundingClientRect();
             engineRef.current?.handleMouseDown(
               e.button,
@@ -557,8 +1329,410 @@ export default function App() {
           }}
           onMouseUp={(e) => engineRef.current?.handleMouseUp(e.button)}
           onMouseLeave={() => engineRef.current?.handleMouseUp(0)}
-          onContextMenu={(e) => e.preventDefault()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if (!user || hud.phase !== 'PLAYING') {
+              setPlayerContextMenu(null);
+              return;
+            }
+            const rect = e.currentTarget.getBoundingClientRect();
+            const hit = engineRef.current?.findRemotePlayerAtScreenPos(
+              e.clientX - rect.left,
+              e.clientY - rect.top
+            );
+            if (!hit) {
+              setPlayerContextMenu(null);
+              return;
+            }
+            const wp = worldPlayers.find((p) => p.uid === hit.uid);
+            setPlayerContextMenu({
+              uid: hit.uid,
+              username: wp?.username ?? hit.username,
+              role: wp?.role ?? (hit.isAdmin ? 'admin' : 'player'),
+              x: e.clientX,
+              y: e.clientY,
+            });
+          }}
         />
+
+        {/* Right-Click World Player Context Menu */}
+        {user && hud.phase === 'PLAYING' && playerContextMenu && (() => {
+          const target = playerContextMenu;
+          const isFriend = friends.some((f) => f.uid === target.uid);
+          const menuLeft = Math.max(8, Math.min(window.innerWidth - 196, target.x + 6));
+          const menuTop = Math.max(8, Math.min(window.innerHeight - 196, target.y + 6));
+          const fallbackOnline: RoomPlayerEntry[] = [
+            {
+              peerId: '',
+              uid: target.uid,
+              username: target.username,
+              zone: hud.mapId,
+              region: hud.regionLabel,
+              tx: 0,
+              ty: 0,
+              role: target.role,
+              updatedAt: Date.now(),
+            },
+            ...worldPlayers,
+          ];
+          return (
+            <div
+              style={{ left: menuLeft, top: menuTop }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onContextMenu={(e) => e.preventDefault()}
+              className="fixed z-50 w-44 bg-[#111522]/98 border border-[#3a435e] shadow-2xl p-1.5 space-y-1 select-none"
+            >
+              <div className="px-2 py-1 border-b border-[#252c40] flex items-center gap-1.5">
+                {target.role === 'admin' && (
+                  <Crown className="w-3 h-3 text-yellow-400 shrink-0" />
+                )}
+                {target.role === 'vip' && (
+                  <Sparkles className="w-3 h-3 text-cyan-400 shrink-0" />
+                )}
+                <span
+                  className={`text-xs font-mono font-semibold truncate ${
+                    target.role === 'admin'
+                      ? 'text-yellow-300'
+                      : target.role === 'vip'
+                      ? 'text-cyan-300'
+                      : 'text-slate-100'
+                  }`}
+                >
+                  {target.username}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayerContextMenu(null);
+                  if (isFriend) {
+                    void removeFriend(user.uid, target.uid)
+                      .then(() =>
+                        engineRef.current?.notifyAction(`Removed ${target.username}`, '#94a3b8')
+                      )
+                      .catch((err) =>
+                        engineRef.current?.notifyAction(
+                          err instanceof Error ? err.message : 'Remove friend failed',
+                          '#f87171'
+                        )
+                      );
+                  } else {
+                    void sendFriendRequest({
+                      fromUid: user.uid,
+                      fromUsername: hud.username,
+                      fromRole: getUserRole(user),
+                      targetName: target.username,
+                      myFriends: friends,
+                      onlinePlayersFallback: fallbackOnline,
+                    })
+                      .then((res) =>
+                        engineRef.current?.notifyAction(
+                          res.outcome === 'accepted'
+                            ? `You and ${res.username} are now friends!`
+                            : `Friend request sent to ${res.username}!`,
+                          '#38bdf8'
+                        )
+                      )
+                      .catch((err) =>
+                        engineRef.current?.notifyAction(
+                          err instanceof Error ? err.message : 'Friend request failed',
+                          '#f87171'
+                        )
+                      );
+                  }
+                }}
+                className={`w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono border border-transparent cursor-pointer ${
+                  isFriend
+                    ? 'text-slate-200 hover:bg-[#1e2436] hover:border-slate-500/60'
+                    : 'text-sky-200 hover:bg-sky-950/70 hover:border-sky-500/60'
+                }`}
+              >
+                {isFriend ? (
+                  <UserMinus className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                ) : (
+                  <UserPlus className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                )}
+                <span>{isFriend ? 'Remove Friend' : 'Add Friend'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayerContextMenu(null);
+                  void sendGroupInvite({
+                    fromUid: user.uid,
+                    fromUsername: hud.username,
+                    fromRole: getUserRole(user),
+                    fromClassId: hud.classId,
+                    target: { uid: target.uid, username: target.username },
+                    groupType: 'party',
+                    existingGroup: partyGroup,
+                    currentGroups: myGroups,
+                    onlinePlayersFallback: fallbackOnline,
+                  })
+                    .then(() =>
+                      engineRef.current?.notifyAction(
+                        `Party invite sent to ${target.username}`,
+                        '#34d399'
+                      )
+                    )
+                    .catch((err) =>
+                      engineRef.current?.notifyAction(
+                        err instanceof Error ? err.message : 'Party invite failed',
+                        '#f87171'
+                      )
+                    );
+                }}
+                className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-emerald-200 hover:bg-emerald-950/70 border border-transparent hover:border-emerald-500/60 cursor-pointer"
+              >
+                <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Invite to Party</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayerContextMenu(null);
+                  void sendGroupInvite({
+                    fromUid: user.uid,
+                    fromUsername: hud.username,
+                    fromRole: getUserRole(user),
+                    fromClassId: hud.classId,
+                    target: { uid: target.uid, username: target.username },
+                    groupType: 'raid',
+                    existingGroup: raidGroup,
+                    currentGroups: myGroups,
+                    onlinePlayersFallback: fallbackOnline,
+                  })
+                    .then(() =>
+                      engineRef.current?.notifyAction(
+                        `Raid invite sent to ${target.username}`,
+                        '#fbbf24'
+                      )
+                    )
+                    .catch((err) =>
+                      engineRef.current?.notifyAction(
+                        err instanceof Error ? err.message : 'Raid invite failed',
+                        '#f87171'
+                      )
+                    );
+                }}
+                className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-amber-200 hover:bg-amber-950/70 border border-transparent hover:border-amber-500/60 cursor-pointer"
+              >
+                <Swords className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Invite to Raid</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayerContextMenu(null);
+                  if (activeTrade) {
+                    engineRef.current?.notifyAction('Finish your current trade first!', '#fbbf24');
+                    return;
+                  }
+                  void createTradeRequest({
+                    fromUid: user.uid,
+                    fromUsername: hud.username,
+                    fromRole: getUserRole(user),
+                    toUid: target.uid,
+                    toUsername: target.username,
+                    toRole: target.role,
+                  })
+                    .then(() =>
+                      engineRef.current?.notifyAction(
+                        `Trade request sent to ${target.username}`,
+                        '#fbbf24'
+                      )
+                    )
+                    .catch((err) =>
+                      engineRef.current?.notifyAction(
+                        err instanceof Error ? err.message : 'Trade failed',
+                        '#f87171'
+                      )
+                    );
+                }}
+                className="w-full flex items-center gap-2 px-2 py-1 text-[11px] font-mono text-amber-100 hover:bg-amber-950/70 border border-transparent hover:border-amber-400/60 cursor-pointer"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>Trade Player</span>
+              </button>
+            </div>
+          );
+        })()}
+
+        {/* Party & Raid Unit Frames + Top-Left Invite & Friend Request Alerts underneath the ZONE box */}
+        {user && hud.phase === 'PLAYING' && (
+          <GroupUnitFrames
+            myUid={user.uid}
+            hud={hud}
+            partyGroup={partyGroup}
+            raidGroup={raidGroup}
+            pendingInvites={pendingInvites}
+            pendingFriendRequests={pendingFriendRequests}
+            worldPlayers={worldPlayers}
+            onRespondInvite={async (invite, accept) => {
+              await respondToGroupInvite({
+                invite,
+                myUid: user.uid,
+                myUsername: hud.username,
+                myRole: getUserRole(user),
+                myClassId: hud.classId,
+                accept,
+                currentSameTypeGroup: invite.groupType === 'party' ? partyGroup : raidGroup,
+                currentGroups: myGroups,
+              });
+              engineRef.current?.notifyAction(
+                accept
+                  ? `Joined ${invite.fromUsername}'s ${invite.groupType}!`
+                  : `Declined ${invite.fromUsername}'s ${invite.groupType} invite.`,
+                accept ? '#34d399' : '#94a3b8'
+              );
+            }}
+            onRespondFriendRequest={async (req, accept) => {
+              await respondToFriendRequest({
+                request: req,
+                myUid: user.uid,
+                myUsername: hud.username,
+                myRole: getUserRole(user),
+                accept,
+              });
+              engineRef.current?.notifyAction(
+                accept
+                  ? `You and ${req.fromUsername} are now friends!`
+                  : `Declined ${req.fromUsername}'s friend request.`,
+                accept ? '#38bdf8' : '#94a3b8'
+              );
+            }}
+            onWhisperMember={(member: GroupMember) => {
+              void openWhisperComposer({ uid: member.uid, username: member.username }, true).catch(
+                (err) => {
+                  engineRef.current?.notifyAction(
+                    err instanceof Error ? err.message : 'Cannot whisper member',
+                    '#f87171'
+                  );
+                }
+              );
+            }}
+            onTeleportMember={(member: GroupMember) => {
+              const rv = hud.remoteVitals.find((r) => r.uid === member.uid);
+              if (rv) {
+                engineRef.current?.teleportToTeammate({
+                  mapId: rv.zone as MapId,
+                  x: rv.x,
+                  y: rv.y,
+                  targetName: rv.username,
+                });
+                return;
+              }
+              const wp = worldPlayers.find((p) => p.uid === member.uid);
+              if (wp) {
+                engineRef.current?.teleportToTeammate({
+                  mapId: wp.zone as MapId,
+                  tx: wp.tx,
+                  ty: wp.ty,
+                  targetName: wp.username,
+                });
+                return;
+              }
+              engineRef.current?.notifyAction(`${member.username} is offline`, '#f87171');
+            }}
+            onTradeMember={(member: GroupMember) => {
+              if (!user) return;
+              if (activeTrade) {
+                engineRef.current?.notifyAction('Finish your current trade first!', '#fbbf24');
+                return;
+              }
+              void createTradeRequest({
+                fromUid: user.uid,
+                fromUsername: hud.username,
+                fromRole: getUserRole(user),
+                toUid: member.uid,
+                toUsername: member.username,
+                toRole: member.role,
+              }).catch((err) => {
+                engineRef.current?.notifyAction(
+                  err instanceof Error ? err.message : 'Trade failed',
+                  '#f87171'
+                );
+              });
+            }}
+            onLeaveGroup={async (group) => {
+              if (!user) return;
+              await leaveOrDisbandGroup(group, user.uid);
+              engineRef.current?.notifyAction(
+                group.type === 'raid' ? 'Left Raid group' : 'Left Party',
+                '#94a3b8'
+              );
+            }}
+          />
+        )}
+
+        {/* Krozeey-Exclusive Toggleable Admin Tool */}
+        {isAdmin && hud.phase === 'PLAYING' && !adminPanelOpen && (
+          <button
+            type="button"
+            onClick={() => setAdminPanelOpen(true)}
+            title="Toggle Krozeey Admin Inspector [F9]"
+            className="absolute top-3 left-[254px] z-30 flex items-center gap-1.5 px-2.5 py-1 bg-[#14110b]/95 border border-amber-500/70 hover:border-amber-300 hover:bg-amber-950/70 text-[11px] font-mono font-bold text-amber-300 shadow-lg cursor-pointer transition-colors"
+          >
+            <Shield className="w-3.5 h-3.5 text-amber-400" />
+            <span>ADMIN [F9]</span>
+          </button>
+        )}
+
+        {isAdmin && hud.phase === 'PLAYING' && (
+          <AdminToolPanel
+            isOpen={adminPanelOpen}
+            onClose={() => setAdminPanelOpen(false)}
+            gold={accountProfile?.gold ?? hud.gold}
+            currentMapId={hud.mapId}
+            playerTile={engineRef.current?.getPlayerTileCoords() ?? { tx: 0, ty: 0 }}
+            fortresses={engineRef.current?.getRealmFortresses() ?? []}
+            godMode={adminGodMode}
+            onToggleGodMode={(enabled) => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              setAdminGodMode(enabled);
+              engineRef.current?.setAdminGodMode(enabled);
+            }}
+            onGiveItem={(item) => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              engineRef.current?.adminGiveItem(item);
+            }}
+            onSpawnBag={(tier, items) => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              engineRef.current?.adminSpawnBag(tier, items);
+            }}
+            onTeleport={(opts) => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              engineRef.current?.adminTeleportToLocation(opts);
+            }}
+            onAdjustGold={async (delta) => {
+              const activeUser = currentUserRef.current;
+              if (!activeUser || !isAdminAccount(activeUser)) return;
+              const nextGold = await adjustAccountGold(activeUser.uid, delta);
+              updateGoldState(nextGold);
+              retroAudio.playPotion();
+              engineRef.current?.notifyAction(
+                delta >= 0 ? `+${delta.toLocaleString()}g` : `${delta.toLocaleString()}g`,
+                '#facc15'
+              );
+            }}
+            onRefillAll={() => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              engineRef.current?.adminRefillVitalsAndPotions();
+            }}
+            onLevelUp={(levels) => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              engineRef.current?.adminLevelUp(levels);
+            }}
+            onResetLevel={() => {
+              if (!isAdminAccount(currentUserRef.current)) return;
+              engineRef.current?.adminResetLevel();
+            }}
+          />
+        )}
 
         {/* Interactive Portal or NPC Prompt */}
         {user && hud.phase === 'PLAYING' && hud.nearbyInteractable && !activeNpcModal && (
@@ -577,33 +1751,107 @@ export default function App() {
           </div>
         )}
 
-        {/* Tutorial Objective Banner */}
-        {user && hud.phase === 'PLAYING' && hud.zone === 'TUTORIAL' && !hud.nearbyInteractable && hud.tutorialHint && (
-          <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 bg-[#0d1018]/90 border border-amber-500/50 px-4 py-1.5 text-xs font-mono text-amber-200 whitespace-nowrap">
-            {hud.tutorialHint}
-          </div>
-        )}
-
-        {/* Helpful Nexus Hint Banner */}
-        {user && hud.phase === 'PLAYING' && hud.mapId === 'NEXUS' && !hud.nearbyInteractable && (
-          <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 bg-[#0d1018]/85 border border-[#2d3448] px-4 py-1.5 text-xs font-mono text-slate-300 whitespace-nowrap">
-            Portals: N (Realm) · NW (Vault) · NE (Auction House) · SW (Housing) · Quick-Sell NPC by spawn
-          </div>
-        )}
-
-        {/* Helpful Sub-Room Hint Banner */}
-        {user &&
-          hud.phase === 'PLAYING' &&
-          (hud.mapId === 'VAULT' || hud.mapId === 'AUCTION' || hud.mapId === 'HOUSING') &&
-          !hud.nearbyInteractable && (
-            <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 bg-[#0d1018]/85 border border-[#2d3448] px-4 py-1.5 text-xs font-mono text-slate-300 whitespace-nowrap">
-              {hud.mapId === 'VAULT'
-                ? 'Walk to Keeper Aldric to open your Vault · South Portal or [R] returns to Nexus'
-                : hud.mapId === 'AUCTION'
-                ? 'Walk to Auctioneer Vance to browse or post auctions · South Portal or [R] returns to Nexus'
-                : 'Interact with Small Chest, Pet Home, or Potion Station · South Portal or [R] returns to Nexus'}
+        {/* Global Admin Announcement Banner (visible across all tabs & even when chat collapsed) */}
+        {user && hud.phase === 'PLAYING' && announcementBanner && (
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute top-14 left-1/2 -translate-x-1/2 z-30 max-w-[560px] w-max bg-amber-950/95 border-2 border-yellow-400 px-3.5 py-2 shadow-2xl flex items-center justify-start gap-2 font-mono text-xs"
+          >
+            <Megaphone className="w-4 h-4 text-yellow-300 shrink-0" />
+            <div className="flex items-center justify-start gap-2 text-left leading-[16px]">
+              <span className="font-bold text-yellow-300 shrink-0 leading-[16px]">
+                [ANNOUNCEMENT]
+              </span>
+              <span className="text-white font-semibold leading-[16px]">
+                {announcementBanner.text}
+              </span>
             </div>
-          )}
+            <button
+              type="button"
+              onClick={() => setAnnouncementBanner(null)}
+              className="ml-1 text-amber-300 hover:text-white cursor-pointer shrink-0 flex items-center justify-center"
+              aria-label="Dismiss announcement"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Bottom-Left Toggleable 5-Tab ChatBox */}
+        {user && hud.phase === 'PLAYING' && (
+          <ChatBox
+            activeTab={activeChatTab}
+            onToggleTab={(tab) => {
+              setActiveChatTab((prev) => {
+                const next = prev === tab ? null : tab;
+                if (next) {
+                  setUnreadTabs((u) => (u[next] ? { ...u, [next]: false } : u));
+                }
+                return next;
+              });
+            }}
+            worldMessages={worldMessages}
+            gameLogs={visibleGameLogs}
+            partyMessages={visiblePartyMessages}
+            raidMessages={visibleRaidMessages}
+            tradeMessages={tradeMessages}
+            inParty={Boolean(partyGroup)}
+            inRaid={Boolean(raidGroup)}
+            isAdmin={isAdmin}
+            unreadTabs={unreadTabs}
+            whisperTarget={whisperTarget}
+            onSelectWhisperTarget={(target) => {
+              void openWhisperComposer(target, true).catch((err) => {
+                engineRef.current?.notifyAction(
+                  err instanceof Error ? err.message : 'Cannot whisper player',
+                  '#f87171'
+                );
+              });
+            }}
+            onClearWhisperTarget={() => setWhisperTarget(null)}
+            onSendMessage={async (channel, text) => {
+              if (!user) return;
+              const groupId =
+                channel === 'party' ? partyGroup?.id : channel === 'raid' ? raidGroup?.id : undefined;
+              await sendChatMessage({
+                channel,
+                groupId,
+                senderUid: user.uid,
+                senderName: hud.username,
+                senderRole: getUserRole(user),
+                text,
+              });
+            }}
+            onSendWhisper={sendVerifiedWhisper}
+            onSlashCommand={handleSlashCommand}
+          />
+        )}
+
+        {/* Incoming Player-to-Player Trade Request Banner */}
+        {user && hud.phase === 'PLAYING' && pendingIncomingTrade && (
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 bg-[#141722]/95 border border-amber-400/80 px-3.5 py-2 shadow-2xl text-xs font-mono"
+          >
+            <span className="text-amber-200 font-semibold">
+              {pendingIncomingTrade.fromUsername} wants to trade with you
+            </span>
+            <button
+              type="button"
+              onClick={() => void respondToTradeRequest(pendingIncomingTrade.id, true)}
+              className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-400 cursor-pointer"
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              onClick={() => void respondToTradeRequest(pendingIncomingTrade.id, false)}
+              className="px-2.5 py-1 bg-[#1e2334] hover:bg-[#2a3147] text-slate-300 border border-[#3a425c] cursor-pointer"
+            >
+              Decline
+            </button>
+          </div>
+        )}
 
         {cloudError && user && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-red-950/90 border border-red-500 px-4 py-2 text-xs font-mono text-red-100">
@@ -660,13 +1908,208 @@ export default function App() {
           onPickupBagItem={(idx) => engineRef.current?.pickupFromNearbyBag(idx)}
           onTakeAllBag={() => engineRef.current?.takeAllFromNearbyBag()}
           onTeleportNexus={() => engineRef.current?.teleportToNexus()}
-          onToggleOffCenter={() => engineRef.current?.toggleOffCenterCamera()}
-          onResetCamera={() => engineRef.current?.resetCameraAngle()}
-          onOpenSettings={() => setIsSettingsOpen(true)}
+          onOpenFriends={() => {
+            setWorldOpen(false);
+            setIsSettingsOpen(false);
+            setFriendsOpen((prev) => {
+              const next = !prev;
+              if (next) {
+                void fetchWorldOnlinePlayers()
+                  .then((list) => setWorldPlayers(sortWorldPlayers(list)))
+                  .catch(() => {});
+              }
+              return next;
+            });
+          }}
+          onOpenWorld={() => {
+            setFriendsOpen(false);
+            setIsSettingsOpen(false);
+            setWorldOpen((prev) => {
+              const next = !prev;
+              if (next) {
+                void fetchWorldOnlinePlayers()
+                  .then((list) => setWorldPlayers(sortWorldPlayers(list)))
+                  .catch(() => {});
+              }
+              return next;
+            });
+          }}
+          onlinePlayerCount={worldPlayers.length}
+          pendingInviteCount={pendingInvites.length + pendingFriendRequests.length}
+          onOpenSettings={() => {
+            setFriendsOpen(false);
+            setWorldOpen(false);
+            setIsSettingsOpen((prev) => !prev);
+          }}
           onToggleMute={() => engineRef.current?.toggleMute()}
           onReturnToCharacters={handleChangeCharacter}
           autoFireKey={autoFireKey}
           abilityKey={abilityKey}
+        />
+      )}
+
+      {/* Friends, Party/Raid & Blocked Players Modal */}
+      {user && (
+        <FriendsModal
+          isOpen={friendsOpen}
+          onClose={() => setFriendsOpen(false)}
+          myUid={user.uid}
+          friends={friends}
+          blocked={blocked}
+          worldPlayers={worldPlayers}
+          partyGroup={partyGroup}
+          raidGroup={raidGroup}
+          pendingInvites={pendingInvites}
+          pendingFriendRequests={pendingFriendRequests}
+          onAddFriend={async (name) => {
+            const res = await sendFriendRequest({
+              fromUid: user.uid,
+              fromUsername: hud.username,
+              fromRole: getUserRole(user),
+              targetName: name,
+              myFriends: friends,
+              onlinePlayersFallback: worldPlayers,
+            });
+            return res.outcome === 'accepted'
+              ? `You and ${res.username} are now friends!`
+              : `Friend request sent to ${res.username}!`;
+          }}
+          onRemoveFriend={async (targetUid) => {
+            await removeFriend(user.uid, targetUid);
+          }}
+          onBlockPlayer={async (target) => {
+            await blockPlayer(user.uid, target, worldPlayers);
+          }}
+          onUnblockPlayer={async (targetUid) => {
+            await unblockPlayer(user.uid, targetUid);
+          }}
+          onInviteToGroup={async (target, groupType) => {
+            await sendGroupInvite({
+              fromUid: user.uid,
+              fromUsername: hud.username,
+              fromRole: getUserRole(user),
+              fromClassId: hud.classId,
+              target,
+              groupType,
+              existingGroup: groupType === 'party' ? partyGroup : raidGroup,
+              currentGroups: myGroups,
+              onlinePlayersFallback: worldPlayers,
+            });
+          }}
+          onRespondInvite={async (invite, accept) => {
+            await respondToGroupInvite({
+              invite,
+              myUid: user.uid,
+              myUsername: hud.username,
+              myRole: getUserRole(user),
+              myClassId: hud.classId,
+              accept,
+              currentSameTypeGroup: invite.groupType === 'party' ? partyGroup : raidGroup,
+              currentGroups: myGroups,
+            });
+          }}
+          onRespondFriendRequest={async (req, accept) => {
+            await respondToFriendRequest({
+              request: req,
+              myUid: user.uid,
+              myUsername: hud.username,
+              myRole: getUserRole(user),
+              accept,
+            });
+          }}
+          onWhisperPlayer={(target) => {
+            void openWhisperComposer(target, true)
+              .then(() => setFriendsOpen(false))
+              .catch((err) => {
+                engineRef.current?.notifyAction(
+                  err instanceof Error ? err.message : 'Cannot whisper player',
+                  '#f87171'
+                );
+              });
+          }}
+          onLeaveGroup={async (group) => {
+            await leaveOrDisbandGroup(group, user.uid);
+          }}
+          onKickMember={async (group, targetUid) => {
+            await kickGroupMember(group.id, user.uid, targetUid);
+          }}
+        />
+      )}
+
+      {/* World Online Player Roster (Admin > VIP > Players) */}
+      {user && (
+        <WorldPlayersModal
+          isOpen={worldOpen}
+          onClose={() => setWorldOpen(false)}
+          myUid={user.uid}
+          players={worldPlayers}
+          friends={friends}
+          onRefresh={async () => {
+            const list = await fetchWorldOnlinePlayers();
+            setWorldPlayers(sortWorldPlayers(list));
+          }}
+          onAddFriend={async (name) => {
+            const res = await sendFriendRequest({
+              fromUid: user.uid,
+              fromUsername: hud.username,
+              fromRole: getUserRole(user),
+              targetName: name,
+              myFriends: friends,
+              onlinePlayersFallback: worldPlayers,
+            });
+            return res.outcome === 'accepted'
+              ? `You and ${res.username} are now friends!`
+              : `Friend request sent to ${res.username}!`;
+          }}
+          onWhisperPlayer={async (target) => {
+            await openWhisperComposer(target, true);
+            setWorldOpen(false);
+          }}
+          onInviteToGroup={async (target, groupType) => {
+            await sendGroupInvite({
+              fromUid: user.uid,
+              fromUsername: hud.username,
+              fromRole: getUserRole(user),
+              fromClassId: hud.classId,
+              target,
+              groupType,
+              existingGroup: groupType === 'party' ? partyGroup : raidGroup,
+              currentGroups: myGroups,
+              onlinePlayersFallback: worldPlayers,
+            });
+          }}
+          onBlockPlayer={async (target) => {
+            await blockPlayer(user.uid, target, worldPlayers);
+          }}
+        />
+      )}
+
+      {/* Live Two-Party Player Trade Modal */}
+      {user && activeTrade && (
+        <TradeModal
+          trade={activeTrade}
+          myUid={user.uid}
+          inventory={hud.inventory}
+          onUpdateOffer={async (offerSlots, offerItemIds) => {
+            const side = activeTrade.fromUid === user.uid ? 'from' : 'to';
+            await updateTradeOffer({
+              tradeId: activeTrade.id,
+              side,
+              offerSlots,
+              offerItemIds,
+            });
+          }}
+          onSetAccept={async (accept) => {
+            const side = activeTrade.fromUid === user.uid ? 'from' : 'to';
+            await setTradeAccepted({
+              tradeId: activeTrade.id,
+              side,
+              accept,
+            });
+          }}
+          onCancel={async () => {
+            await cancelTradeSession(activeTrade.id);
+          }}
         />
       )}
 
@@ -862,6 +2305,18 @@ export default function App() {
         onAbilityKeyChange={setAbilityKey}
         nexusKey={nexusKey}
         onNexusKeyChange={setNexusKey}
+        allowTrades={socialSettings.allowTrades}
+        onAllowTradesChange={(allowTrades) =>
+          handleUpdateSocialSettings({ ...socialSettings, allowTrades })
+        }
+        allowWhispers={socialSettings.allowWhispers}
+        onAllowWhispersChange={(allowWhispers) =>
+          handleUpdateSocialSettings({ ...socialSettings, allowWhispers })
+        }
+        isAdmin={isAdmin}
+        onRebindingChange={(rebinding) => {
+          isRebindingKeyRef.current = rebinding;
+        }}
       />
     </div>
   );

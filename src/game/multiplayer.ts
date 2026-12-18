@@ -1,6 +1,6 @@
 import Peer, { DataConnection } from 'peerjs';
 import { removeNexusRoomPresence, syncNexusRoomPresence } from '../firebase';
-import { ClassId, PeerStatePayload, RoomPlayerEntry } from './types';
+import { ClassId, PeerStatePayload, PlayerRole, RoomPlayerEntry } from './types';
 
 const VALID_CLASSES = new Set<ClassId>([
   'wizard',
@@ -16,29 +16,51 @@ export interface PeerMultiplayerCallbacks {
   onRemoteState: (peerId: string, payload: PeerStatePayload) => void;
   onRemoteLeave: (peerId: string) => void;
   onClearAllRemotes: () => void;
+  onWorldPlayersUpdated?: (players: RoomPlayerEntry[]) => void;
 }
 
 function parsePeerStatePayload(raw: unknown): PeerStatePayload | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
+  const uid = typeof obj.uid === 'string' ? obj.uid.trim().slice(0, 64) : undefined;
   const x = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : null;
   const y = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : null;
   const vx = typeof obj.vx === 'number' && Number.isFinite(obj.vx) ? obj.vx : 0;
   const vy = typeof obj.vy === 'number' && Number.isFinite(obj.vy) ? obj.vy : 0;
   const hp = typeof obj.hp === 'number' && Number.isFinite(obj.hp) ? obj.hp : null;
   const maxHp = typeof obj.maxHp === 'number' && Number.isFinite(obj.maxHp) ? obj.maxHp : null;
+  const mp = typeof obj.mp === 'number' && Number.isFinite(obj.mp) ? obj.mp : undefined;
+  const maxMp = typeof obj.maxMp === 'number' && Number.isFinite(obj.maxMp) ? obj.maxMp : undefined;
   const cls = typeof obj.class === 'string' && VALID_CLASSES.has(obj.class as ClassId)
     ? (obj.class as ClassId)
     : null;
   const username = typeof obj.username === 'string' ? obj.username.trim().slice(0, 16) : '';
   const zone = typeof obj.zone === 'string' ? obj.zone.trim() : '';
+  const region = typeof obj.region === 'string' ? obj.region.trim().slice(0, 48) : undefined;
   const timestamp =
     typeof obj.timestamp === 'number' && Number.isFinite(obj.timestamp) ? obj.timestamp : Date.now();
+  const isAdmin = obj.isAdmin === true;
 
   if (x === null || y === null || hp === null || maxHp === null || !cls || !username || !zone) {
     return null;
   }
-  return { x, y, vx, vy, hp, maxHp, class: cls, username, zone, timestamp };
+  return {
+    uid,
+    x,
+    y,
+    vx,
+    vy,
+    hp,
+    maxHp,
+    mp,
+    maxMp,
+    class: cls,
+    username,
+    zone,
+    region,
+    timestamp,
+    isAdmin,
+  };
 }
 
 export class PeerMultiplayerClient {
@@ -51,6 +73,8 @@ export class PeerMultiplayerClient {
   private currentZone: string | null = null;
   private uid: string | null = null;
   private username = 'PixelHero';
+  private role: PlayerRole = 'player';
+  private region = 'Nexus';
 
   private broadcastRafId: number | null = null;
   private lastBroadcastRafMs = 0;
@@ -63,7 +87,13 @@ export class PeerMultiplayerClient {
     this.callbacks = callbacks;
   }
 
-  public async enterZone(zone: string, uid: string, username: string): Promise<void> {
+  public async enterZone(
+    zone: string,
+    uid: string,
+    username: string,
+    role: PlayerRole = 'player',
+    region = 'Nexus'
+  ): Promise<void> {
     if (this.destroyed || !zone || !uid) return;
 
     const seq = ++this.enterSeq;
@@ -71,6 +101,8 @@ export class PeerMultiplayerClient {
     this.currentZone = zone;
     this.uid = uid;
     this.username = username.trim().slice(0, 16) || 'PixelHero';
+    this.role = role;
+    this.region = region.trim().slice(0, 48) || zone;
 
     if (zoneChanged) {
       this.callbacks.onClearAllRemotes();
@@ -83,7 +115,20 @@ export class PeerMultiplayerClient {
       return;
     }
 
-    await this.syncAndConnect(zone, uid, this.username, myPeerId);
+    await this.syncAndConnect(zone, uid, this.username, this.role, this.region, myPeerId);
+  }
+
+  public updatePresenceMeta(region: string, username?: string, role?: PlayerRole): void {
+    const cleanRegion = region.trim().slice(0, 48);
+    if (cleanRegion) this.region = cleanRegion;
+    if (username !== undefined) {
+      this.username = username.trim().slice(0, 16) || 'PixelHero';
+    }
+    if (role !== undefined) {
+      this.role = role;
+    }
+    if (this.destroyed || !this.currentZone || !this.uid || !this.peerId) return;
+    void this.syncAndConnect(this.currentZone, this.uid, this.username, this.role, this.region, this.peerId);
   }
 
   public async leave(): Promise<void> {
@@ -187,19 +232,31 @@ export class PeerMultiplayerClient {
     zone: string,
     uid: string,
     username: string,
+    role: PlayerRole,
+    region: string,
     myPeerId: string
   ): Promise<void> {
-    const activePeers: RoomPlayerEntry[] = await syncNexusRoomPresence({
+    const local = this.callbacks.getLocalState();
+    const tx = local ? Math.max(0, Math.floor(local.x / 32)) : 0;
+    const ty = local ? Math.max(0, Math.floor(local.y / 32)) : 0;
+    const selfEntry: RoomPlayerEntry = {
       peerId: myPeerId,
       uid,
       username,
       zone,
+      region: local?.region || region,
+      tx,
+      ty,
+      role,
       updatedAt: Date.now(),
-    });
+    };
+    const activePeers: RoomPlayerEntry[] = await syncNexusRoomPresence(selfEntry);
 
     if (this.destroyed || this.currentZone !== zone || !this.peer || this.peer.destroyed) {
       return;
     }
+
+    this.callbacks.onWorldPlayersUpdated?.([selfEntry, ...activePeers]);
 
     const sameZonePeers = activePeers.filter(
       (p) => p.zone === zone && p.peerId !== myPeerId
@@ -320,7 +377,7 @@ export class PeerMultiplayerClient {
     }
 
     if (this.heartbeatTimer === null) {
-      // Refresh rooms/nexus presence every 20s (<30s TTL) without spamming Firestore
+      // Refresh rooms/nexus presence every 15s (<30s TTL) without spamming Firestore
       this.heartbeatTimer = window.setInterval(() => {
         if (
           this.destroyed ||
@@ -334,8 +391,9 @@ export class PeerMultiplayerClient {
         }
         const local = this.callbacks.getLocalState();
         const name = local?.username ?? this.username;
-        void this.syncAndConnect(this.currentZone, this.uid, name, this.peerId);
-      }, 20000);
+        const reg = local?.region ?? this.region;
+        void this.syncAndConnect(this.currentZone, this.uid, name, this.role, reg, this.peerId);
+      }, 15000);
     }
   }
 

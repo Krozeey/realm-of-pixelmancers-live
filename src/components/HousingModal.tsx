@@ -418,10 +418,10 @@ export const HousingModal: React.FC<HousingModalProps> = ({
                 </div>
               </div>
 
-              <div className="min-h-[44px] bg-[#0b0d14] border border-[#23293c] px-3 py-2 flex items-center justify-between text-xs">
+              <div className="h-[52px] overflow-hidden bg-[#0b0d14] border border-[#23293c] px-3 py-2 flex items-center justify-between text-xs">
                 {hoveredItem ? (
                   <>
-                    <span className={`font-semibold ${tierColor(hoveredItem.tier)}`}>
+                    <span className={`font-semibold truncate ${tierColor(hoveredItem.tier)}`}>
                       {hoveredItem.name} ({hoveredItem.tier}) —{' '}
                       <span className="font-normal text-slate-300">{hoveredItem.description}</span>
                     </span>
